@@ -153,6 +153,59 @@ func TestSeatReserveNoCeilingsLeavesSeatAlone(t *testing.T) {
 	}
 }
 
+// A capped window that a fresh full usage read does not carry counts as zero,
+// as the hub's cap guard reads it, so the seat opens. A partial read, or a
+// full read older than the stale bound (the reads since have failed), proves
+// nothing about the window and leaves the seat stale.
+func TestSeatReserveWindowAbsentFromFullReadCountsAsZero(t *testing.T) {
+	m, seat, _ := newAdvisoryQuotaManager(t, "claude")
+	m.mu.Lock()
+	m.auths[seat.ID].Metadata[SeatReserveCapsKey] = map[string]any{"Fable": 80.0}
+	m.mu.Unlock()
+	cfg := m.runtimeConfig.Load().(*config.Config)
+	fable := func(at time.Time) (SeatReserveWindow, bool) {
+		t.Helper()
+		current, _ := m.GetByID(seat.ID)
+		view, ok := SeatReserveStatus(current, at)
+		if !ok || len(view.Windows) != 1 || view.Windows[0].Window != "Fable" {
+			t.Fatalf("reserve view = %+v (ok %v), want the Fable ceiling alone", view, ok)
+		}
+		blocked, _ := seatReserveBlock(current, reserveFable, at)
+		return view.Windows[0], blocked
+	}
+
+	start := time.Now()
+	partial := map[string]QuotaWindow{"seven_day": {Utilization: 10, ResetsAt: start.Add(24 * time.Hour), ObservedAt: start}}
+	m.applyClaudeQuotaUsage(context.Background(), cfg, seat, partial, start)
+	if window, blocked := fable(start); window.State != SeatReserveStateStale || !blocked {
+		t.Fatalf("after a partial read without Fable: %s (blocked %v), want stale and held", window.State, blocked)
+	}
+
+	applyAdvisoryQuota(m, seat, advisoryQuotaWindows(start, 85), `{}`, start)
+	if window, blocked := fable(start); window.State != SeatReserveStateHeld || !blocked {
+		t.Fatalf("after a full read at Fable 85: %s (blocked %v), want held", window.State, blocked)
+	}
+
+	// The Fable window resets and the next full read no longer carries it.
+	reset := start.Add(time.Minute)
+	omitted := advisoryQuotaWindows(reset, 10)
+	delete(omitted, "Fable")
+	applyAdvisoryQuota(m, seat, omitted, `{}`, reset)
+	window, blocked := fable(reset)
+	if window.State != SeatReserveStateOpen || blocked {
+		t.Errorf("after a full read without Fable: %s (blocked %v), want open", window.State, blocked)
+	}
+	if window.Utilization == nil || *window.Utilization != 0 || window.ObservedAt == nil || !window.ObservedAt.Equal(reset) {
+		t.Errorf("after a full read without Fable: utilization %v at %v, want 0 at the read %v", window.Utilization, window.ObservedAt, reset)
+	}
+
+	// No full read since: the omission ages out with the read and proves nothing.
+	aged := reset.Add(3*time.Minute + time.Second)
+	if window, blocked := fable(aged); window.State != SeatReserveStateStale || !blocked {
+		t.Errorf("three polls after the last full read: %s (blocked %v), want stale and held", window.State, blocked)
+	}
+}
+
 func TestSeatReserveOverrideLiftsBothUntilItsEnd(t *testing.T) {
 	now := time.Now()
 	auth := reserveSeat(map[string]any{"Fable": 80.0, "seven_day": 70.0}, map[string]float64{"Fable": 90, "seven_day": 90}, now, now)

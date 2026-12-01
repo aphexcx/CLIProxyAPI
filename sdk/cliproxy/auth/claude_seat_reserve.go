@@ -25,6 +25,8 @@ import (
 // The hold is never silently open: a window with no usage figure, a figure
 // older than seatReserveStaleAfterPolls poll intervals, or a figure from a
 // window that has already reset holds the seat until a fresh read arrives.
+// A window that a fresh full usage read omits counts as zero, as the cap
+// guard reads it; a partial read or a failed one proves nothing.
 // An override, written only by the guarded management route, lifts the
 // ceilings until a time no later than the first reset among them.
 const (
@@ -269,6 +271,11 @@ func SeatReserveStatus(auth *Auth, now time.Time) (view SeatReserveView, ok bool
 			state.Models = append([]string(nil), modelWindows[window]...)
 		}
 		figure, observed := auth.Quota.Windows[window]
+		if !observed && !auth.Quota.usageObservedAt.IsZero() {
+			// A full usage read omitted the window: no active usage, as the cap
+			// guard reads it. The read's own age bounds it below.
+			figure, observed = QuotaWindow{ObservedAt: auth.Quota.usageObservedAt}, true
+		}
 		if observed {
 			utilization, observedAt := figure.Utilization, figure.ObservedAt
 			state.Utilization, state.ObservedAt = &utilization, &observedAt
