@@ -2327,6 +2327,28 @@
     "no_grant": "No usable unexpired grant",
     "ranking_rule": "Fable at cap, then near cap; longest until weekly reset, then earliest grant expiry. Excludes stale reads and recovery within 24 hours. Holder action only."
   },
+  "claude_seat_reserve": {
+    "title": "Pool ceilings",
+    "window_seven_day": "7-day (all models)",
+    "window_five_hour": "5-hour (all models)",
+    "window_model": "{{window}}",
+    "line": "{{window}}: ceiling {{cap}}%, used {{used}}%",
+    "line_no_figure": "{{window}}: ceiling {{cap}}%, no usage figure",
+    "state_open": "open to the pool",
+    "state_held": "holds the seat",
+    "state_stale": "holds the seat (no fresh figure)",
+    "state_lifted": "lifted",
+    "invalid": "This seat's ceilings cannot be read, so the pool is kept off every model of the seat.",
+    "lifted": "Lifted until {{until}} by {{by}}.",
+    "lift": "Lift until reset",
+    "lift_confirm": "Lift every ceiling of this seat until {{until}}? The pool may then use the seat's reserve.",
+    "lift_confirm_unknown": "Lift every ceiling of this seat for up to a day? No reset time is known yet.",
+    "confirm": "Lift",
+    "cancel": "Cancel",
+    "end": "End now",
+    "busy": "Saving…",
+    "failed": "The hub refused: {{error}}"
+  },
   "claude_reset_spend": {
     "kind_name": "{{name}} ({{code}})",
     "kind_fable": "Fable reset",

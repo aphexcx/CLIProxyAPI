@@ -41,6 +41,7 @@ import {
 } from '../seatCard';
 import { ClaudeLimitResets } from '../providers/claude/ClaudeLimitResets';
 import { ClaudeResetSpendSection } from '../providers/claude/ClaudeResetSpend';
+import { ClaudeSeatReserveSection } from '../providers/claude/ClaudeSeatReserve';
 import { hasClaudeUsageData } from '../providers/claude/data';
 import { getCodexPlanLabel } from '../providers/codex/planLabel';
 import { hasCodexUsageData } from '../providers/codex/data';
@@ -301,6 +302,13 @@ export function QuotaCard(props: QuotaCardProps) {
         )}
 
         {claudeAfterPlan && <div className={styles.resetColumn}>{claudeAfterPlan}</div>}
+
+        {/* The seat's own ceilings and their override sit on the card face, never in Details. */}
+        {entry.type === 'claude' && file.quota_reserve && (
+          <div className={styles.resetColumn}>
+            <ClaudeSeatReserveSection file={file} actionClassName={styles.actionPill} />
+          </div>
+        )}
 
         {/* A Claude seat's spend controls live in Details and need no usage load first. */}
         {(status !== 'idle' || entry.type === 'claude') && (

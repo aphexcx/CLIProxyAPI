@@ -2333,6 +2333,28 @@
     "no_grant": "Không có lượt đặt lại còn hạn và khả dụng",
     "ranking_rule": "Ưu tiên tài khoản đã hoặc gần đạt giới hạn Fable, rồi thời gian còn lại đến khi khôi phục tuần dài nhất và hạn lượt đặt lại sớm nhất. Loại dữ liệu cũ và tài khoản khôi phục trong 24 giờ. Chỉ chủ tài khoản thao tác."
   },
+  "claude_seat_reserve": {
+    "title": "Trần của pool",
+    "window_seven_day": "7 ngày (mọi mô hình)",
+    "window_five_hour": "5 giờ (mọi mô hình)",
+    "window_model": "{{window}}",
+    "line": "{{window}}: trần {{cap}}%, đã dùng {{used}}%",
+    "line_no_figure": "{{window}}: trần {{cap}}%, chưa có số liệu sử dụng",
+    "state_open": "mở cho pool",
+    "state_held": "đang giữ tài khoản",
+    "state_stale": "đang giữ tài khoản (không có số liệu mới)",
+    "state_lifted": "đã gỡ",
+    "invalid": "Không đọc được trần của tài khoản này, nên pool không dùng mô hình nào của tài khoản.",
+    "lifted": "Đã gỡ đến {{until}}, người gỡ: {{by}}.",
+    "lift": "Gỡ đến lúc đặt lại",
+    "lift_confirm": "Gỡ mọi trần của tài khoản này đến {{until}}? Khi đó pool có thể dùng phần dự trữ của tài khoản.",
+    "lift_confirm_unknown": "Gỡ mọi trần của tài khoản này tối đa một ngày? Chưa biết thời điểm đặt lại.",
+    "confirm": "Gỡ",
+    "cancel": "Hủy",
+    "end": "Kết thúc ngay",
+    "busy": "Đang lưu…",
+    "failed": "Hub từ chối: {{error}}"
+  },
   "claude_reset_spend": {
     "kind_name": "{{name}} ({{code}})",
     "kind_fable": "Lượt đặt lại Fable",
