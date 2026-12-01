@@ -16,6 +16,7 @@ type quotaUsagePolicy struct {
 	modelWindows map[string][]string
 	windowCaps   map[string]float64
 	maxAge       time.Duration
+	pollInterval time.Duration
 }
 
 func reportedQuotaProvider(auth *Auth) bool {
@@ -28,7 +29,8 @@ func setQuotaUsagePolicy(auth *Auth, cfg *internalconfig.Config) {
 	}
 	quota := cfg.Claude.Quota.WithDefaults()
 	interval, _ := time.ParseDuration(quota.PollInterval)
-	auth.Quota.usagePolicy = &quotaUsagePolicy{modelWindows: quota.ModelWindows, maxAge: 2 * max(interval, claudeQuotaMinimumPollInterval)}
+	pollInterval := max(interval, claudeQuotaMinimumPollInterval)
+	auth.Quota.usagePolicy = &quotaUsagePolicy{modelWindows: quota.ModelWindows, maxAge: 2 * pollInterval, pollInterval: pollInterval}
 	if strings.EqualFold(auth.Provider, "claude") && quota.Enabled && !quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 		caps := make(map[string]float64, len(quota.ModelWindows))
 		for window := range quota.ModelWindows {
