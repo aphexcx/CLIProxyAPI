@@ -99,14 +99,67 @@ export const CLAUDE_SEAT_RESERVE_ACTIONS: ClaudeSeatReserveActions = {
   end: endClaudeSeatReserve,
 };
 
+/** A seat's reserve as the hub last reported it, with the generation it came with. */
+export interface ClaudeSeatReserveUpdate {
+  name: string;
+  quota_reserve?: ClaudeSeatReserve;
+  credential_generation?: string;
+}
+
+const reserveListeners = new Set<(updates: ClaudeSeatReserveUpdate[]) => void>();
+let reserveAnswers = 0;
+
+/** The quota page keeps its list current from these, so a remounted card shows the hub's state. */
+export function subscribeClaudeSeatReserves(
+  listener: (updates: ClaudeSeatReserveUpdate[]) => void
+) {
+  reserveListeners.add(listener);
+  return () => {
+    reserveListeners.delete(listener);
+  };
+}
+
+export function publishClaudeSeatReserves(updates: ClaudeSeatReserveUpdate[]) {
+  for (const listener of reserveListeners) listener(updates);
+}
+
+/** Counts Lift and End answers: a listing read begun before one is older than it. */
+export const captureClaudeSeatReserveAnswers = () => reserveAnswers;
+
 /**
- * One press of the card's control: the seat as the card read it (its index and
- * generation), recorded as the quota page. Answers the hub's new reserve, or
- * undefined when the answer carries none.
+ * The list with each named seat's reserve replaced; the same list when none
+ * changed. An update from another generation of the seat is skipped: a
+ * generation change already reloads the whole list, identity included.
+ */
+export function applyClaudeSeatReserveUpdates<
+  T extends { name: string; quota_reserve?: ClaudeSeatReserve; credential_generation?: string },
+>(files: T[], updates: ClaudeSeatReserveUpdate[]): T[] {
+  const byName = new Map(updates.map((update) => [update.name, update]));
+  let changed = false;
+  const next = files.map((file) => {
+    const update = byName.get(file.name);
+    if (
+      !update ||
+      update.credential_generation !== file.credential_generation ||
+      JSON.stringify(update.quota_reserve) === JSON.stringify(file.quota_reserve)
+    ) {
+      return file;
+    }
+    changed = true;
+    return { ...file, quota_reserve: update.quota_reserve };
+  });
+  return changed ? next : files;
+}
+
+/**
+ * One press of the card's control: the seat as the card read it (its name,
+ * index and generation), recorded as the quota page. Answers the hub's new
+ * reserve, or undefined when the answer carries none; the quota page's list
+ * takes the same answer.
  */
 export async function runClaudeSeatReserveAction(
   action: 'lift' | 'end',
-  seat: { authIndex: string; generation: string },
+  seat: { name: string; authIndex: string; generation: string },
   actions: ClaudeSeatReserveActions = CLAUDE_SEAT_RESERVE_ACTIONS
 ): Promise<{ reserve: ClaudeSeatReserve; generation: string } | undefined> {
   const request: ClaudeSeatReserveRequest = {
@@ -115,8 +168,12 @@ export async function runClaudeSeatReserveAction(
     by: CLAUDE_SEAT_RESERVE_PANEL_BY,
   };
   const result = await actions[action](request);
+  reserveAnswers++;
   const reserve = readClaudeSeatReserve(result?.quota_reserve);
-  return reserve
-    ? { reserve, generation: result?.credential_generation ?? seat.generation }
-    : undefined;
+  if (!reserve) return undefined;
+  const generation = result?.credential_generation ?? seat.generation;
+  publishClaudeSeatReserves([
+    { name: seat.name, quota_reserve: reserve, credential_generation: generation },
+  ]);
+  return { reserve, generation };
 }

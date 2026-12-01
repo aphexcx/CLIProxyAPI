@@ -157,7 +157,11 @@ export function ClaudeSeatReserveSection({
     setBusy(true);
     setError(undefined);
     try {
-      const next = await runClaudeSeatReserveAction(action, { authIndex, generation }, actions);
+      const next = await runClaudeSeatReserveAction(
+        action,
+        { name: file.name, authIndex, generation },
+        actions
+      );
       if (next) setAnswer({ basis, ...next });
       setConfirming(false);
     } catch (errSend) {
