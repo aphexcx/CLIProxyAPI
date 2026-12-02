@@ -50,6 +50,9 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/claude/limit-resets", s.mgmt.GetClaudeLimitResets)
 	// The one route that can spend a banked reset, and only of a named kind.
 	v8.POST("/claude/limit-resets/spend", s.mgmt.SpendClaudeLimitReset)
+	// The only writers of a seat's reserve override: lift its ceilings for a bounded time, or end that now.
+	v8.POST("/claude/reserve-override", s.mgmt.LiftClaudeSeatReserve)
+	v8.DELETE("/claude/reserve-override", s.mgmt.EndClaudeSeatReserve)
 	v8.POST("/credentials/quota", s.mgmt.GetClaudeCredentialQuota)
 	v8.POST("/credentials", s.mgmt.UploadAuthFileV8)
 	v8.DELETE("/credentials", s.mgmt.DeleteAuthFileV8)

@@ -2353,6 +2353,28 @@
     "no_grant": "沒有可用且未過期的重設",
     "ranking_rule": "優先達到或接近 Fable 上限的帳戶，再依距每週恢復時間由長到短、重設到期時間由早到晚排序。排除過期資料及 24 小時內恢復的帳戶。僅限持有人操作。"
   },
+  "claude_seat_reserve": {
+    "title": "號池上限",
+    "window_seven_day": "7 天（所有模型）",
+    "window_five_hour": "5 小時（所有模型）",
+    "window_model": "{{window}}",
+    "line": "{{window}}：上限 {{cap}}%，已用 {{used}}%",
+    "line_no_figure": "{{window}}：上限 {{cap}}%，暫無用量資料",
+    "state_open": "對號池開放",
+    "state_held": "已暫停此帳號",
+    "state_stale": "已暫停此帳號（無最新資料）",
+    "state_lifted": "已解除",
+    "invalid": "無法讀取此帳號的上限，號池不會使用此帳號的任何模型。",
+    "lifted": "已解除至 {{until}}，操作人：{{by}}。",
+    "lift": "解除至重置",
+    "lift_confirm": "將此帳號的所有上限解除至 {{until}}？號池隨後可使用此帳號的預留額度。",
+    "lift_confirm_unknown": "將此帳號的所有上限解除最多一天？尚不知道重置時間。",
+    "confirm": "解除",
+    "cancel": "取消",
+    "end": "立即結束",
+    "busy": "儲存中…",
+    "failed": "伺服器拒絕：{{error}}"
+  },
   "claude_reset_spend": {
     "kind_name": "{{name}} ({{code}})",
     "kind_fable": "Fable 重設",

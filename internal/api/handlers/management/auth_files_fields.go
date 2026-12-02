@@ -306,6 +306,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			delete(req, key)
 		}
 	}
+	if errReserve := h.checkSeatReservePatch(req); errReserve != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errReserve.Error()})
+		return
+	}
 
 	ctx := c.Request.Context()
 
@@ -407,6 +411,9 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 					return &authFileFieldPatchError{message: "excluded_models must be a string array or null"}
 				}
 			}
+		}
+		if fieldPath == coreauth.SeatReserveCapsKey && value != nil && !strings.EqualFold(strings.TrimSpace(targetAuth.Provider), "claude") {
+			return &authFileFieldPatchError{message: coreauth.SeatReserveCapsKey + " applies to Claude seats only"}
 		}
 		if targetAuth.Metadata == nil {
 			targetAuth.Metadata = make(map[string]any)

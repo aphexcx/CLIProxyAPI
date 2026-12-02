@@ -12,6 +12,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { authFilesApi } from '@/services/api';
 import { subscribeClaudeResetCredentials } from '@/services/api/claudeLimitResets';
+import {
+  applyClaudeSeatReserveUpdates,
+  subscribeClaudeSeatReserves,
+} from '@/services/api/claudeSeatReserve';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconSearch, IconX } from '@/components/ui/icons';
@@ -118,6 +122,16 @@ export function QuotaPage() {
   // Reload the full card identity too; changing only the reset generation could
   // show a new account's observations under the old account's label.
   useEffect(() => subscribeClaudeResetCredentials(() => void loadFiles(true)), [loadFiles]);
+
+  // A Lift or an End answer, and each shared cache read, carry a seat's new
+  // reserve. Keep the list current so a remounted card does not show the old one.
+  useEffect(
+    () =>
+      subscribeClaudeSeatReserves((updates) =>
+        setFiles((current) => applyClaudeSeatReserveUpdates(current, updates))
+      ),
+    []
+  );
 
   useEffect(() => {
     void loadFiles();

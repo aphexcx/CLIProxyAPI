@@ -1,4 +1,10 @@
 import { authFilesApi } from '@/services/api/authFiles';
+import { apiClient } from '@/services/api/client';
+import {
+  captureClaudeSeatReserveAnswers,
+  publishClaudeSeatReserves,
+  readClaudeSeatReserve,
+} from '@/services/api/claudeSeatReserve';
 
 export const QUOTA_CACHE_READ_INTERVAL_MS = 5_000;
 const subscribers = new Set<symbol>();
@@ -14,7 +20,23 @@ function scheduleRead() {
     try {
       // One cache-only list read seeds all visible seats using the existing
       // connection, file-generation and overlapping-response guards.
-      await authFilesApi.list();
+      const connection = apiClient.getConnectionRevision();
+      const answers = captureClaudeSeatReserveAnswers();
+      const data = await authFilesApi.list();
+      // The same read carries each seat's reserve for the page's list. A Lift
+      // or an End answered meanwhile is newer than this listing: keep it.
+      if (
+        connection === apiClient.getConnectionRevision() &&
+        answers === captureClaudeSeatReserveAnswers()
+      ) {
+        publishClaudeSeatReserves(
+          (data?.files ?? []).map((file) => ({
+            name: file.name,
+            quota_reserve: readClaudeSeatReserve(file.quota_reserve),
+            credential_generation: file.credential_generation,
+          }))
+        );
+      }
     } catch {
       // Retain the last snapshot; the next shared read can recover.
     } finally {

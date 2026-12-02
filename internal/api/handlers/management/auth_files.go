@@ -733,6 +733,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			if errLast != nil {
 				entry["claude_last_reset_spend_error"] = errLast.Error()
 			}
+			// The seat's own ceilings, which of them hold it now, and any override.
+			if reserve, ok := coreauth.SeatReserveStatus(auth, time.Now()); ok {
+				entry["quota_reserve"] = reserve
+			}
 		}
 		if snapshot, ok := h.cachedCodexUsage(auth, false); ok {
 			entry["codex_usage"] = codexUsagePayload(snapshot)

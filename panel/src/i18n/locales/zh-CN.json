@@ -2325,6 +2325,28 @@
     "no_grant": "没有可用且未过期的重置",
     "ranking_rule": "优先达到或接近 Fable 上限的账户，然后按距每周恢复时间从长到短、重置到期时间从早到晚排序。排除过期数据及 24 小时内恢复的账户。仅限持有人操作。"
   },
+  "claude_seat_reserve": {
+    "title": "号池上限",
+    "window_seven_day": "7 天（所有模型）",
+    "window_five_hour": "5 小时（所有模型）",
+    "window_model": "{{window}}",
+    "line": "{{window}}：上限 {{cap}}%，已用 {{used}}%",
+    "line_no_figure": "{{window}}：上限 {{cap}}%，暂无用量数据",
+    "state_open": "对号池开放",
+    "state_held": "已暂停此账号",
+    "state_stale": "已暂停此账号（无最新数据）",
+    "state_lifted": "已解除",
+    "invalid": "无法读取此账号的上限，号池不会使用此账号的任何模型。",
+    "lifted": "已解除至 {{until}}，操作人：{{by}}。",
+    "lift": "解除至重置",
+    "lift_confirm": "将此账号的所有上限解除至 {{until}}？号池随后可使用此账号的预留额度。",
+    "lift_confirm_unknown": "将此账号的所有上限解除最多一天？尚不知道重置时间。",
+    "confirm": "解除",
+    "cancel": "取消",
+    "end": "立即结束",
+    "busy": "保存中…",
+    "failed": "服务器拒绝：{{error}}"
+  },
   "claude_reset_spend": {
     "kind_name": "{{name}} ({{code}})",
     "kind_fable": "Fable 重置",

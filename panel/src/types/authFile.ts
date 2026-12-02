@@ -3,6 +3,7 @@
  */
 
 import type { RecentRequestBucket } from '@/utils/recentRequests';
+import type { ClaudeSeatReserve } from '@/services/api/claudeSeatReserve';
 import type { ClaudeUsagePayload, CodexUsagePayload } from './quota';
 
 /** Native poll-loop snapshot carried by v8 credentials and credentials/quota. */
@@ -111,6 +112,8 @@ export interface AuthFileItem {
   recentRequests?: RecentRequestBucket[];
   /** Absent on older servers. Never interpreted as credential health. */
   cooldownSnapshot?: AuthFileCooldownSnapshot;
+  /** A Claude seat's own ceilings (v8 only); absent when the seat has none. */
+  quota_reserve?: ClaudeSeatReserve;
   [key: string]: unknown;
 }
 

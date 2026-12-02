@@ -231,6 +231,53 @@ and a later usage poll may restore a hold if the window remains full.
 `routing.cooldown.save-cooldown-status: true` persists holds across restarts;
 usage observations and ranks are never written to auth files.
 
+### Claude seat reserve
+
+A Claude seat can keep part of its own quota back from the pool. Set
+`quota_window_caps` on the seat with `PATCH /credentials/fields`; it is stored in
+the seat file, so it survives a restart:
+
+```json
+{"name": "claude-seat.json", "quota_window_caps": {"Fable": 80, "seven_day": 70}}
+```
+
+Each key is `five_hour`, `seven_day` or a `model-windows` display name; each value
+is greater than 0 and at most 100. `null` removes the ceilings. At every pick the
+seat is held for a window's models once that window's reported utilization reaches
+its ceiling: a model window (`Fable`) holds only the models mapped to it, while
+`five_hour` and `seven_day` hold every model. A held seat is refused like a seat in
+cooldown, so when every other seat is out the request gets a 429 with the reset
+time; it never fails over to the reserve. A window with no figure (for example
+before the first usage read after a restart), a figure older than three poll
+intervals, or a figure from a window that has already reset holds the seat until a
+fresh read arrives, and the log says so (`claude quota: reserve stale`). The
+reserve needs `upstream.claude.quota.enabled: true`: without usage reads every
+capped window stays held. A seat held at a `seven_day` ceiling is not a target for
+any placement, including the Opus preference for Fable-held seats.
+
+`POST /claude/reserve-override` lifts the ceilings for a bounded time:
+
+```json
+{"auth_index": "...", "credential_generation": "...", "by": "who, on whose word", "reason": "optional", "until": "optional RFC 3339", "windows": ["optional subset"]}
+```
+
+`credential_generation` must match the seat as the caller read it (409 otherwise)
+and `by` is required. The override lifts every ceiling unless `windows` names some,
+until `until`, which must be after now and no later than the first reset among the
+lifted ceilings; without `until` it runs to that reset, and when no window reports a
+reset it is bounded by one day. The record (`by`, `at`, `until`, `reason`) is stored
+in the seat file as `quota_caps_override`, which `PATCH /credentials/fields` refuses
+to write. `DELETE /claude/reserve-override` with the same `auth_index`,
+`credential_generation` and `by` ends it now. Both log the change
+(`claude quota: reserve override on` / `off`); an override reaching its end is
+logged once as `claude quota: reserve override expired`.
+
+`GET /credentials` adds `quota_reserve` to a seat with ceilings: each window's
+`cap`, `utilization`, `observed_at`, `resets_at`, `state` (`open`, `held`, `stale`
+or `lifted`) and `all_models`, the `held` windows, `lifted`, and the `override`.
+The quota page shows it on the seat's card, with a Lift control (confirmed first)
+and End now while lifted.
+
 ## Operational endpoints
 
 All paths below are relative to `/v8/management`. Request and response bodies

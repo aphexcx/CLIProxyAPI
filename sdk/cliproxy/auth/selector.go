@@ -1285,6 +1285,10 @@ func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model stri
 	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
 		return true, blockReasonOther, time.Time{}
 	}
+	// A seat's own reserve refuses the pool at its ceiling; it never fails over.
+	if held, next := seatReserveBlock(auth, model, now); held {
+		return true, blockReasonCooldown, next
+	}
 	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {
 		next := authForce
 		if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(next) {
