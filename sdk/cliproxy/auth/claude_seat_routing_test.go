@@ -198,6 +198,94 @@ func TestClaudeSeatRoutingPerModel(t *testing.T) {
 	}
 }
 
+func (f *seatRoutingFixture) reserveFigures(weekUsed, fableUsed float64, observed, weekReset, fableReset time.Time) {
+	auth, _ := f.m.GetByID(f.ids[0])
+	f.m.applyTestClaudeQuotaUsage(context.Background(), f.m.runtimeConfig.Load().(*config.Config), auth,
+		map[string]QuotaWindow{
+			"seven_day": {Utilization: weekUsed, ResetsAt: weekReset},
+			"Fable":     {Utilization: fableUsed, ResetsAt: fableReset},
+			"five_hour": {Utilization: 10, ResetsAt: observed.Add(3 * time.Hour)},
+		}, observed)
+}
+
+func TestClaudeFableReserveOutranksWarmBindingAndQuotaRankForNonFable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSeatRoutingFixture(t, &FillFirstSelector{})
+		if got := f.request(t, "warm", seatOpus, "", "execute"); got != f.ids[0] {
+			t.Fatalf("first seat = %s", got)
+		}
+		now := time.Now()
+		f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+		ranked, _ := f.m.GetByID(f.ids[0])
+		if ranked.QuotaRank(now) != 1 {
+			t.Fatal("fixture must have rank 1")
+		}
+		if got := f.request(t, "warm", seatOpus, "", "execute"); got != f.ids[1] {
+			t.Errorf("warm Opus seat = %s, want %s", got, f.ids[1])
+		}
+		if got := f.request(t, "new", seatOpus, "", "stream"); got != f.ids[1] {
+			t.Errorf("new Opus seat = %s, want %s", got, f.ids[1])
+		}
+		if got := f.request(t, "fable", quotaFable, "", "execute"); got != f.ids[0] {
+			t.Errorf("Fable seat = %s, want %s", got, f.ids[0])
+		}
+		if len(f.events("claude routing: client moved")) != 1 {
+			t.Error("expected one move of the warm conversation")
+		}
+	})
+}
+
+func TestClaudeFableReserveFallsBackToOnlyReadySeatAndLogsReason(t *testing.T) {
+	f := newSeatRoutingFixture(t, &FillFirstSelector{})
+	f.m.Remove(context.Background(), f.ids[1])
+	now := time.Now()
+	f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+	for range 2 {
+		if got := f.request(t, "fallback", seatOpus, "", "execute"); got != f.ids[0] {
+			t.Fatalf("only ready seat = %s", got)
+		}
+	}
+	for _, event := range f.events("claude routing: request") {
+		if event.Data["reason"] != "fable_reserve_fallback" {
+			t.Errorf("fallback reason = %v", event.Data["reason"])
+		}
+	}
+}
+
+func TestClaudeFableReserveRequiresFreshAvailableFableAndBothResetsBeyondAnHour(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		fable                      float64
+		age, weekReset, fableReset time.Duration
+	}{
+		{"FableAtCap", 100, 0, 24 * time.Hour, 24 * time.Hour},
+		{"Stale", 63, 3 * time.Minute, 24 * time.Hour, 24 * time.Hour},
+		{"WeekResetsInOneHour", 63, 0, time.Hour, 24 * time.Hour},
+		{"FableResetsInOneHour", 63, 0, 24 * time.Hour, time.Hour},
+		{"ExpiredWeek", 63, 0, -time.Minute, 24 * time.Hour},
+		{"InsufficientMargin", 81, 0, 24 * time.Hour, 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newSeatRoutingFixture(t, &FillFirstSelector{})
+				now := time.Now()
+				f.reserveFigures(84, tc.fable, now.Add(-tc.age), now.Add(tc.weekReset), now.Add(tc.fableReset))
+				if got := f.request(t, "open", seatOpus, "", "execute"); got != f.ids[0] {
+					t.Errorf("eligible Opus seat = %s, want %s", got, f.ids[0])
+				}
+			})
+		})
+	}
+}
+
+func TestFableReserveLeavesCodexSelectionUnchanged(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	selector := &FillFirstSelector{}
+	if m.claudeSelector(selector, []string{"codex"}, nil) != selector {
+		t.Fatal("Codex pool acquired Claude seat selection")
+	}
+}
+
 func TestClaudeSeatRoutingFallbackAndCounts(t *testing.T) {
 	f := newSeatRoutingFixture(t, &RoundRobinSelector{})
 	f.quota(t, f.ids[0], 10)

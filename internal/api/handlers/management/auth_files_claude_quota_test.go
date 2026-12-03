@@ -11,8 +11,60 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+func TestV8CredentialsShowFableReserveSinceFiguresThresholdsAndWeekRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := coreauth.NewManager(nil, nil, nil)
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		cfg.Claude.Quota.Enabled = true
+		m.SetConfig(cfg)
+		now := time.Now()
+		id := t.Name()
+		registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: "claude-fable-5-1"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		registerAuthForLookupTest(t, m, &coreauth.Auth{
+			ID: id, Provider: "claude", Status: coreauth.StatusActive,
+			Attributes: map[string]string{"runtime_only": "true"},
+			Metadata:   map[string]any{"access_token": "test-only"},
+			Quota: coreauth.QuotaState{Windows: map[string]coreauth.QuotaWindow{
+				"seven_day": {Utilization: 84, ResetsAt: now.Add(24 * time.Hour), ObservedAt: now},
+				"Fable":     {Utilization: 63, ResetsAt: now.Add(24 * time.Hour), ObservedAt: now},
+			}},
+		})
+		h := NewHandlerWithoutConfigFilePath(cfg, m)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil)
+		ctx.Set(ConfigV8ContextKey, true)
+		h.ListAuthFiles(ctx)
+		var payload struct {
+			Files []struct {
+				Quota struct {
+					Reserve struct {
+						Reserved bool
+						Since    time.Time
+						Week     float64 `json:"week_left_percent"`
+						Fable    float64 `json:"fable_left_percent"`
+						Low      float64 `json:"week_left_threshold_percent"`
+						Margin   float64 `json:"margin_threshold_percent"`
+					} `json:"fable_reserve"`
+					Counts *coreauth.ClaudeWeekRequests `json:"week_requests"`
+				}
+			}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || len(payload.Files) != 1 {
+			t.Fatalf("credentials response status %d, entries %d, error %v", rec.Code, len(payload.Files), err)
+		}
+		q := payload.Files[0].Quota
+		r := q.Reserve
+		if !r.Reserved || !r.Since.Equal(now) || r.Week != 16 || r.Fable != 37 || r.Low != 20 || r.Margin != 20 || q.Counts == nil {
+			t.Fatalf("unexpected quota view %+v", q)
+		}
+	})
+}
 
 func TestV8CredentialsExposeClaudeQuotaWindowsRankAndHold(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
