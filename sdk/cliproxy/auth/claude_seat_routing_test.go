@@ -137,6 +137,51 @@ func (f *seatRoutingFixture) events(message string) []log.Entry {
 	return events
 }
 
+func TestClaudeWeekRolloverReportsLastObservationAndCountsSuccessfulRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSeatRoutingFixture(t, &FillFirstSelector{})
+		id := f.ids[0]
+		f.m.Remove(context.Background(), f.ids[1])
+		auth, _ := f.m.GetByID(id)
+		cfg := f.m.runtimeConfig.Load().(*config.Config)
+		now := time.Now()
+		reset := now.Add(time.Hour)
+		poll := func(week, fable float64, at, reset time.Time) {
+			f.m.applyTestClaudeQuotaUsage(context.Background(), cfg, auth, map[string]QuotaWindow{
+				"seven_day": {Utilization: week, ResetsAt: reset},
+				"Fable":     {Utilization: fable, ResetsAt: reset},
+			}, at)
+		}
+		poll(84, 63, now, reset)
+		f.request(t, "measurement", quotaFable, "", "execute")
+		f.request(t, "measurement", seatOpus, "", "execute")
+		f.request(t, "measurement", seatOpus, "", "count")
+		snapshot, _ := f.m.ClaudeQuotaCached(id)
+		if snapshot.WeekRequests != (ClaudeWeekRequests{Fable: 1, NonFable: 1}) {
+			t.Fatalf("counts before reset = %+v", snapshot.WeekRequests)
+		}
+		poll(0, 0, reset, reset.Add(7*24*time.Hour))
+		poll(1, 2, reset.Add(time.Minute), reset.Add(7*24*time.Hour))
+		events := f.events("claude quota: observed window rollover")
+		if len(events) != 1 {
+			t.Fatalf("rollovers = %d, want 1", len(events))
+		}
+		line, err := (&logging.LogFormatter{}).Format(&events[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"week_utilization=84", "fable_left_percent=37", "fable_requests=1", "non_fable_requests=1", reset.UTC().Format(time.RFC3339)} {
+			if !strings.Contains(string(line), want) {
+				t.Errorf("missing %q in %s", want, line)
+			}
+		}
+		snapshot, _ = f.m.ClaudeQuotaCached(id)
+		if snapshot.WeekRequests != (ClaudeWeekRequests{}) {
+			t.Errorf("counts after reset = %+v", snapshot.WeekRequests)
+		}
+	})
+}
+
 func TestClaudeSeatRoutingPerModel(t *testing.T) {
 	for _, path := range []string{"execute", "stream", "count"} {
 		t.Run(path, func(t *testing.T) {

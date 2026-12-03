@@ -62,6 +62,8 @@ var logFieldOrder = []string{
 	"operation", "upstream_host", "reused", "was_idle", "idle_time",
 	"media_session_id", "call_id", "peer", "state", "reason",
 	"client_hash", "previous_auth_index", "request_count", "scarce_model_limited", "placement",
+	"week_rolled", "fable_rolled", "week_utilization", "fable_utilization", "week_reset", "fable_reset",
+	"fable_left_percent", "fable_requests", "non_fable_requests",
 	"previous_organization", "organization", "same_org_available",
 	"kind", "relation", "warm", "outcome", "replaced", "read", "written", "input",
 }

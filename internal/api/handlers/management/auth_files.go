@@ -721,6 +721,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["quota_rank"] = auth.QuotaRank(time.Now())
 		if snapshot, ok := h.cachedClaudeUsage(auth, false); ok {
 			entry["claude_usage"] = claudeUsagePayload(snapshot)
+			if quota.v8 {
+				entry["quota"].(gin.H)["week_requests"] = snapshot.WeekRequests
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
 			// Null means no reset was ever spent through this hub.
