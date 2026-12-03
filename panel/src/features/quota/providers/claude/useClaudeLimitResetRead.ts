@@ -1,6 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { apiClient } from '@/services/api/client';
 import {
+  CLAUDE_LIMIT_RESETS_PROVISIONAL_TTL_MS,
+  CLAUDE_LIMIT_RESETS_TTL_MS,
   readClaudeLimitResets,
   matchClaudeLimitResetSeat,
   getClaudeResetCredentialRevision,
@@ -10,8 +12,9 @@ import {
 
 /**
  * A card's row of the hub's cached reset read, through the one cached GET for
- * all cards, refreshed each minute. A failed refresh keeps the row it had, so
- * its numbers stay on screen marked stale.
+ * all cards, refreshed each minute, and sooner while any seat in the answer is
+ * provisional, so every card ranks from the same answer. A failed refresh
+ * keeps the row it had, so its numbers stay on screen marked stale.
  */
 export function useClaudeLimitResetRead(name: string, generation?: string) {
   const [result, setResult] = useState<{
@@ -31,18 +34,23 @@ export function useClaudeLimitResetRead(name: string, generation?: string) {
   );
   useEffect(() => {
     let active = true;
+    let soon: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       try {
         const response = await readClaudeLimitResets();
         if (active && apiClient.getConnectionRevision() === revision) {
+          const seat = matchClaudeLimitResetSeat(response.seats, name, generation);
           setResult({
-            seat: matchClaudeLimitResetSeat(response.seats, name, generation),
+            seat,
             rule: response.ranking_rule,
             revision,
             name,
             generation,
             credentialRevision,
           });
+          clearTimeout(soon);
+          if (response.seats.some((other) => other.provisional))
+            soon = setTimeout(() => void load(), CLAUDE_LIMIT_RESETS_PROVISIONAL_TTL_MS);
         }
       } catch {
         if (active)
@@ -62,10 +70,11 @@ export function useClaudeLimitResetRead(name: string, generation?: string) {
       }
     };
     void load();
-    const timer = setInterval(() => void load(), 60_000);
+    const timer = setInterval(() => void load(), CLAUDE_LIMIT_RESETS_TTL_MS);
     return () => {
       active = false;
       clearInterval(timer);
+      clearTimeout(soon);
     };
   }, [name, revision, generation, credentialRevision]);
   const current =

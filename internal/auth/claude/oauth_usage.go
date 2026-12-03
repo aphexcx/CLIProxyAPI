@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,11 +21,44 @@ type OAuthUsageWindow struct {
 type controlPlaneHTTPError struct {
 	status int
 	err    error
+	// retryAfter is the answer's Retry-After, when it carried a usable one.
+	retryAfter *time.Duration
 }
 
 func (e *controlPlaneHTTPError) Error() string   { return e.err.Error() }
 func (e *controlPlaneHTTPError) Unwrap() error   { return e.err }
 func (e *controlPlaneHTTPError) StatusCode() int { return e.status }
+
+// RetryAfter is the wait the answer asked for, or nil when it named none.
+func (e *controlPlaneHTTPError) RetryAfter() *time.Duration {
+	if e.retryAfter == nil {
+		return nil
+	}
+	wait := *e.retryAfter
+	return &wait
+}
+
+// controlPlaneRetryAfter reads a Retry-After header in seconds or as an HTTP
+// date. A missing, malformed or already passed value names no wait.
+func controlPlaneRetryAfter(header http.Header, now time.Time) *time.Duration {
+	raw := strings.TrimSpace(header.Get("Retry-After"))
+	if raw == "" {
+		return nil
+	}
+	var wait time.Duration
+	if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
+		if seconds <= 0 || seconds > int64(math.MaxInt64/int64(time.Second)) {
+			return nil
+		}
+		wait = time.Duration(seconds) * time.Second
+	} else if at, errDate := http.ParseTime(raw); errDate == nil {
+		wait = at.Sub(now)
+	}
+	if wait <= 0 {
+		return nil
+	}
+	return &wait
+}
 
 func parseOAuthUsage(body []byte) (map[string]OAuthUsageWindow, error) {
 	type usageWindow struct {

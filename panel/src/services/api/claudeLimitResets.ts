@@ -3,6 +3,11 @@ import { apiClient } from './client';
 /** The hub's cached reset read: it asks the provider nothing. */
 export const CLAUDE_LIMIT_RESETS_PATH = '/claude/limit-resets';
 
+/** How long one read of the hub's cache serves the page. */
+export const CLAUDE_LIMIT_RESETS_TTL_MS = 60_000;
+/** While a row is provisional its fresh read is due at once: look again sooner. */
+export const CLAUDE_LIMIT_RESETS_PROVISIONAL_TTL_MS = 15_000;
+
 /** What is left of one kind of banked reset on a seat, as the hub's cached read counts it. */
 export interface ClaudeResetKindSummary {
   resets_left: number;
@@ -57,6 +62,15 @@ export interface ClaudeLimitResetSeat {
   age_seconds: number | null;
   receivedAt?: number;
   stale: boolean;
+  /**
+   * A claim from another seat may have changed this read: each grant it named
+   * shows no more than the claim left until this seat's fresh read. The rank
+   * stands, marked provisional. Absent on a hub build from before it.
+   */
+  provisional?: boolean;
+  provisional_reason?: string;
+  /** The grants of a provisional read that a claim from another seat named. */
+  claimed_elsewhere?: { grant_id: string; claimed_at: string; resets_left: number }[];
   best_click_rank: number | null;
   rank_reason: string;
   /** Absent on a hub build from before the spend route; empty when no grant is listed. */
@@ -139,7 +153,10 @@ export function readClaudeLimitResets(): Promise<LimitResetsResponse> {
         throw new Error('Reset status belongs to an obsolete credential list');
       const receivedAt = performance.now();
       value = { ...value, seats: value.seats.map((seat) => ({ ...seat, receivedAt })) };
-      cached = { revision, until: startedAt + 60_000, value };
+      const ttl = value.seats.some((seat) => seat.provisional)
+        ? CLAUDE_LIMIT_RESETS_PROVISIONAL_TTL_MS
+        : CLAUDE_LIMIT_RESETS_TTL_MS;
+      cached = { revision, until: startedAt + ttl, value };
       return value;
     })
     .finally(() => {

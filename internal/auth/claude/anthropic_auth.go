@@ -311,10 +311,10 @@ func (o *ClaudeAuth) fetchOAuthControlPlaneJSON(ctx context.Context, endpoint, a
 	}()
 	body, errRead := readClaudeOAuthResponseBody(resp)
 	if errRead != nil {
-		return nil, time.Time{}, &controlPlaneHTTPError{resp.StatusCode, fmt.Errorf("read Claude OAuth %s response: %w", label, errRead)}
+		return nil, time.Time{}, &controlPlaneHTTPError{status: resp.StatusCode, err: fmt.Errorf("read Claude OAuth %s response: %w", label, errRead)}
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, time.Time{}, &controlPlaneHTTPError{resp.StatusCode, fmt.Errorf("fetch Claude OAuth %s failed with status %d", label, resp.StatusCode)}
+		return nil, time.Time{}, &controlPlaneHTTPError{status: resp.StatusCode, err: fmt.Errorf("fetch Claude OAuth %s failed with status %d", label, resp.StatusCode)}
 	}
 	return body, observedAt, nil
 }
@@ -355,7 +355,7 @@ func (o *ClaudeAuth) fetchOAuthUsageSnapshot(ctx context.Context, endpoint, acce
 	}
 	windows, errParse := parseOAuthUsage(body)
 	if errParse != nil {
-		return nil, nil, &controlPlaneHTTPError{http.StatusOK, errParse}
+		return nil, nil, &controlPlaneHTTPError{status: http.StatusOK, err: errParse}
 	}
 	for name, window := range windows {
 		window.ObservedAt = observedAt

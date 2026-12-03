@@ -175,9 +175,10 @@ func TestParseClaudeLimitResetsIgnoresAnUpstreamKindOfAnyShape(t *testing.T) {
 
 // Gate r1 MINOR 12: after a spend the reset cache never shows the spent grant
 // as fresh. The spend's after-read replaces the observation, another seat
-// whose cache lists the grant turns stale, a poll attempt that began before
-// the spend cannot bring the old count back, a failed after-read marks the
-// observation stale, and a replaced credential's cache is left alone.
+// whose cache lists the grant shows no more of it than the claim left (and
+// stays ranked, provisional), a poll attempt that began before the spend
+// cannot bring the old count back, a failed after-read marks the observation
+// stale, and a replaced credential's cache is left alone.
 func TestPublishClaudeResetSpendReadKeepsTheCacheTruthful(t *testing.T) {
 	m, id, twin := newClaudeQuotaManager(t)
 	cfg := m.runtimeConfig.Load().(*config.Config)
@@ -197,8 +198,8 @@ func TestPublishClaudeResetSpendReadKeepsTheCacheTruthful(t *testing.T) {
 	if got := m.ClaudeLimitResetsCached(id); got.Stale || launchLeft() != 1 {
 		t.Fatalf("after the spend: %+v", got)
 	}
-	if got := m.ClaudeLimitResetsCached(twin); !got.Stale || got.Error == "" {
-		t.Fatalf("another seat listing the spent grant still reads fresh: %+v", got)
+	if got := m.ClaudeLimitResetsCached(twin); got.Stale || !got.Provisional || len(got.ClaimedElsewhere) != 1 || cachedLaunchLeft(t, m, twin) != 1 {
+		t.Fatalf("another seat listing the spent grant still shows the pre-claim count: %+v", got)
 	}
 	setAttempt := func(at time.Time) {
 		m.mu.Lock()
@@ -215,6 +216,12 @@ func TestPublishClaudeResetSpendReadKeepsTheCacheTruthful(t *testing.T) {
 	m.PublishClaudeResetSpendRead(base, "launch", true, time.Now().Add(2*time.Second), nil, errors.New("fixture after-read failed"))
 	if got := m.ClaudeLimitResetsCached(id); !got.Stale || got.Error == "" {
 		t.Fatalf("a failed after-read left the observation fresh: %+v", got)
+	}
+	m.mu.Lock()
+	due := m.limitResetSeats[id].due
+	m.mu.Unlock()
+	if wait := time.Until(due); wait < 50*time.Second || wait > time.Minute {
+		t.Fatalf("a failed after-read made the seat's read due in %s, want a minute", wait)
 	}
 	replaced := base.Clone()
 	replaced.Metadata = map[string]any{"access_token": "fixture-replacement-token"}
@@ -315,8 +322,9 @@ func TestPublishClaudeResetSpendReadStartsTheEntryOfANewCredential(t *testing.T)
 
 // Gate r2 MINOR 11: the claim's seat reads stale from the moment the outcome
 // is known, and a sibling's read that was in flight when the claim was sent
-// publishes stale when it lists the grant, though nothing was cached before.
-func TestClaudeResetClaimMarksReadsInFlightStale(t *testing.T) {
+// publishes with the grant shown spent, provisional, and its fresh read due,
+// though nothing was cached before.
+func TestClaudeResetClaimCapsReadsInFlight(t *testing.T) {
 	m, id, twin := newClaudeQuotaManager(t)
 	cfg := m.runtimeConfig.Load().(*config.Config)
 	base, _ := m.GetByID(id)
@@ -332,14 +340,51 @@ func TestClaudeResetClaimMarksReadsInFlightStale(t *testing.T) {
 		t.Fatalf("the claim's seat read fresh while its after-read was pending: %+v", got)
 	}
 	m.recordClaudeLimitResets(context.Background(), cfg, twinBase, json.RawMessage(limitResetsFixture), nil, time.Now())
-	if got := m.ClaudeLimitResetsCached(twin); !got.Stale || got.Error == "" || got.CedarEmber == nil {
-		t.Fatalf("a read in flight at the claim published the pre-claim count as fresh: %+v", got)
+	got := m.ClaudeLimitResetsCached(twin)
+	if got.CedarEmber == nil || !got.Provisional || cachedLaunchLeft(t, m, twin) != 0 || got.CedarEmber.Grants[0].UsableNow {
+		t.Fatalf("a read in flight at the claim published the pre-claim count: %+v", got)
+	}
+	m.mu.Lock()
+	due := m.limitResetSeats[twin].due
+	m.mu.Unlock()
+	if due.IsZero() {
+		t.Fatal("a read in flight at the claim left no fresh read due")
 	}
 	// The sibling's next read, begun after the claim, is fresh again.
 	setClaudeLimitResetAttempt(m, twin, time.Now())
 	m.recordClaudeLimitResets(context.Background(), cfg, twinBase, json.RawMessage(limitResetsFixture), nil, time.Now())
-	if got := m.ClaudeLimitResetsCached(twin); got.Stale {
-		t.Fatalf("a read begun after the claim stayed stale: %+v", got)
+	if got := m.ClaudeLimitResetsCached(twin); got.Stale || got.Provisional || cachedLaunchLeft(t, m, twin) != 2 {
+		t.Fatalf("a read begun after the claim stayed provisional: %+v", got)
+	}
+}
+
+// A sibling whose own read, begun after the claim, returns before the
+// claimer's after-read keeps that read: the after-read neither caps it again
+// nor makes another read due.
+func TestClaudeResetAfterReadLeavesASiblingThatAlreadyReadFresh(t *testing.T) {
+	m, id, twin := newClaudeQuotaManager(t)
+	cfg := m.runtimeConfig.Load().(*config.Config)
+	base, _ := m.GetByID(id)
+	twinBase, _ := m.GetByID(twin)
+	m.recordClaudeLimitResets(context.Background(), cfg, twinBase, json.RawMessage(limitResetsFixture), nil, time.Now())
+	claimAt := time.Now()
+	m.PublishClaudeResetSpendRead(base, "launch", true, claimAt, nil, ErrClaudeResetAfterReadPending)
+	if !m.ClaudeLimitResetsCached(twin).Provisional {
+		t.Fatal("precondition: the sibling was not marked")
+	}
+	spent := strings.Replace(limitResetsFixture, `"resets_left":2`, `"resets_left":1`, 1)
+	setClaudeLimitResetAttempt(m, twin, claimAt.Add(time.Second))
+	m.mu.Lock()
+	m.limitResetSeats[twin].due = time.Time{} // the sibling's due read began
+	m.mu.Unlock()
+	m.recordClaudeLimitResets(context.Background(), cfg, twinBase, json.RawMessage(spent), nil, time.Now())
+	m.PublishClaudeResetSpendRead(base, "launch", true, claimAt.Add(2*time.Second), json.RawMessage(strings.Replace(limitResetsFixture, `"resets_left":2`, `"resets_left":0`, 1)), nil)
+	got := m.ClaudeLimitResetsCached(twin)
+	m.mu.Lock()
+	due := m.limitResetSeats[twin].due
+	m.mu.Unlock()
+	if got.Stale || got.Provisional || cachedLaunchLeft(t, m, twin) != 1 || !due.IsZero() {
+		t.Fatalf("the after-read marked a sibling that had read fresh: due=%v %+v", due, got)
 	}
 }
 

@@ -118,7 +118,7 @@ var errClaudeResetLedgerLocked = errors.New("another process holds the reset spe
 
 // errClaudeResetAfterReadPending marks a seat's cached reset status stale
 // while the grants read after a claim is still in flight.
-var errClaudeResetAfterReadPending = errors.New("the grants read after the claim has not returned yet")
+var errClaudeResetAfterReadPending = coreauth.ErrClaudeResetAfterReadPending
 
 // claudeResetSpendRequest is the spend's body. A selector the caller sends
 // must name something: grant_id and retry_request_id are never empty here.

@@ -108,7 +108,24 @@ type ClaudeLimitResetsSnapshot struct {
 	LastGoodAt           *time.Time         `json:"last_good_at"`
 	AgeSeconds           *int64             `json:"age_seconds"`
 	Stale                bool               `json:"stale"`
+	// Provisional marks a last good read that a claim sent from another seat
+	// may have changed. Each grant such a claim named shows no more than the
+	// claim left, and is listed in ClaimedElsewhere, until this seat's own
+	// fresh read, which is due at once. The rest of the read stands as it was.
+	Provisional       bool                          `json:"provisional"`
+	ProvisionalReason string                        `json:"provisional_reason,omitempty"`
+	ClaimedElsewhere  []ClaudeResetClaimedElsewhere `json:"claimed_elsewhere,omitempty"`
 }
+
+// ClaudeResetClaimedElsewhere is one grant of a provisional read that a
+// claim from another seat named, and what the read now shows left on it.
+type ClaudeResetClaimedElsewhere struct {
+	GrantID    string    `json:"grant_id"`
+	ClaimedAt  time.Time `json:"claimed_at"`
+	ResetsLeft int       `json:"resets_left"`
+}
+
+const claudeResetProvisionalReason = "a claim sent from another seat may have used a grant this seat also lists; that grant shows no more than the claim left until this seat's fresh read"
 
 // ClaudeLimitResetsCached never schedules or performs I/O. A malformed reset
 // block cannot discard its last good observation or advance that observation's age.
@@ -138,6 +155,10 @@ func (m *Manager) ClaudeLimitResetsCached(id string) ClaudeLimitResetsSnapshot {
 		at := seat.polledAt
 		age := max(int64(0), int64(time.Since(at)/time.Second))
 		snapshot.LastGoodAt, snapshot.AgeSeconds = &at, &age
+		snapshot.ClaimedElsewhere = applyClaudeResetClaims(snapshot.CedarEmber, seat.claims)
+		if len(snapshot.ClaimedElsewhere) > 0 {
+			snapshot.Provisional, snapshot.ProvisionalReason = true, claudeResetProvisionalReason
+		}
 	}
 	snapshot.Error = seat.err
 	freshFor := max(seat.interval, claudeQuotaMinimumPollInterval)
@@ -179,12 +200,98 @@ type claudeLimitResetPollSeat struct {
 	// ordering rule serves polls and spends alike: a read that began earlier
 	// changes neither the observation nor its error.
 	observedFrom time.Time
-	// claimedAt is when another seat sent a claim on each grant while this
-	// seat's read was in flight; that read, if it lists one, publishes stale.
-	claimedAt map[string]time.Time
+	// due, when set, is when this seat's next reset read may start without
+	// waiting for a routine slot: at once after a claim elsewhere on a grant
+	// it lists, and after a short rate-limit backoff. Every usage read of a
+	// seat still keeps the minute's spacing, and the fleet its own spacing.
+	due time.Time
+	// claims holds, by grant id, the last claim another seat sent on a grant
+	// this seat may list, until a read of this seat that began after it.
+	claims map[string]claudeResetClaimElsewhere
+}
+
+// claudeResetClaimElsewhere is a claim another seat sent on a grant.
+type claudeResetClaimElsewhere struct {
+	// by is the claiming seat's auth ID.
+	by string
+	// at is when the claim's outcome was known.
+	at time.Time
+	// left is what the claiming seat's own after-read showed left on the
+	// grant: 0 until that read returns, and when it failed or lists none.
+	left int
+	// settled is set once a read of this seat that began after the claim
+	// returned: the claim no longer caps anything, and the claimer's
+	// after-read cannot mark the seat again. The seat's next read drops it.
+	settled bool
 }
 
 const claudeLimitResetInterval = 15 * time.Minute
+
+// A rate-limited reset read retries sooner than a full round: after 2, 4 and
+// 8 minutes, then at the ordinary cadence. A longer Retry-After is honoured,
+// up to the two hours the hub's old schedule could wait at most.
+const (
+	claudeLimitResetRetryFirst      = 2 * time.Minute
+	claudeLimitResetRetryAfterLimit = 2 * time.Hour
+)
+
+// claudeLimitResetRetryWait is the wait after the rateLimits-th 429 in a row.
+func claudeLimitResetRetryWait(rateLimits int, errRead error) time.Duration {
+	wait := min(claudeLimitResetRetryFirst<<min(max(rateLimits-1, 0), 3), claudeLimitResetInterval)
+	var hinted interface{ RetryAfter() *time.Duration }
+	if errors.As(errRead, &hinted) {
+		if retryAfter := hinted.RetryAfter(); retryAfter != nil && *retryAfter > wait {
+			wait = min(*retryAfter, claudeLimitResetRetryAfterLimit)
+		}
+	}
+	return wait
+}
+
+// applyClaudeResetClaims caps each grant of status that a claim elsewhere
+// named at what that claim left, and returns those grants. A grant capped at
+// nothing is not usable now.
+func applyClaudeResetClaims(status *ClaudeLimitResets, claims map[string]claudeResetClaimElsewhere) []ClaudeResetClaimedElsewhere {
+	if status == nil || len(claims) == 0 {
+		return nil
+	}
+	var applied []ClaudeResetClaimedElsewhere
+	for i := range status.Grants {
+		grant := &status.Grants[i]
+		claim, ok := claims[grant.ID]
+		if !ok || claim.settled {
+			continue
+		}
+		grant.ResetsLeft = min(grant.ResetsLeft, claim.left)
+		if grant.ResetsLeft <= 0 {
+			grant.UsableNow = false
+		}
+		applied = append(applied, ClaudeResetClaimedElsewhere{GrantID: grant.ID, ClaimedAt: claim.at, ResetsLeft: grant.ResetsLeft})
+	}
+	return applied
+}
+
+// settleClaudeResetClaims settles each claim elsewhere that a read which
+// began at began already reflects, drops those an earlier read settled, and
+// reports whether a claim the read cannot reflect names a grant it lists.
+func settleClaudeResetClaims(seat *claudeLimitResetPollSeat, began time.Time, status *ClaudeLimitResets) bool {
+	unsettled := false
+	for grantID, claim := range seat.claims {
+		switch {
+		case claim.settled:
+			delete(seat.claims, grantID)
+		case !claim.at.After(began):
+			claim.settled = true
+			seat.claims[grantID] = claim
+		default:
+			for _, grant := range status.Grants {
+				if grant.ID == grantID {
+					unsettled = true
+				}
+			}
+		}
+	}
+	return unsettled
+}
 
 // Consume an already-reserved usage slot, at most once per fifteen minutes.
 // The first slot always reads routine usage. Both URL variants share the same
@@ -201,14 +308,7 @@ func (m *Manager) startClaudeLimitResetsPoll(ctx context.Context, cfg *internalc
 		m.mu.Unlock()
 		return false
 	}
-	if m.limitResetSeats == nil {
-		m.limitResetSeats = make(map[string]*claudeLimitResetPollSeat)
-	}
-	seat := m.limitResetSeats[base.ID]
-	if seat == nil || seat.generation != base.CredentialGeneration() {
-		seat = &claudeLimitResetPollSeat{generation: base.CredentialGeneration()}
-		m.limitResetSeats[base.ID] = seat
-	}
+	seat := m.claudeLimitResetSeatLocked(base)
 	if seat.routinePending {
 		seat.routinePending = false
 		m.mu.Unlock()
@@ -219,16 +319,113 @@ func (m *Manager) startClaudeLimitResetsPoll(ctx context.Context, cfg *internalc
 		m.mu.Unlock()
 		return false
 	}
-	seat.running, seat.attemptedAt, seat.interval = true, time.Now(), max(interval, claudeLimitResetInterval)
-	seat.routinePending = true
-	seat.nextAttempt = seat.attemptedAt.Add(seat.interval)
+	beginClaudeLimitResetsRead(seat, interval, time.Now())
 	m.mu.Unlock()
+	m.readClaudeLimitResets(ctx, cfg, base, poller, seat)
+	return true
+}
+
+// claudeLimitResetSeatLocked returns base's reset entry for its current
+// credential, starting a new one when the credential changed. Callers hold m.mu.
+func (m *Manager) claudeLimitResetSeatLocked(base *Auth) *claudeLimitResetPollSeat {
+	if m.limitResetSeats == nil {
+		m.limitResetSeats = make(map[string]*claudeLimitResetPollSeat)
+	}
+	seat := m.limitResetSeats[base.ID]
+	if seat == nil || seat.generation != base.CredentialGeneration() {
+		seat = &claudeLimitResetPollSeat{generation: base.CredentialGeneration()}
+		m.limitResetSeats[base.ID] = seat
+	}
+	return seat
+}
+
+// beginClaudeLimitResetsRead marks a reset read started at now. The seat's
+// next routine slot reads routine usage, and its next ordinary reset read
+// waits a full round from this one.
+func beginClaudeLimitResetsRead(seat *claudeLimitResetPollSeat, interval time.Duration, now time.Time) {
+	seat.running, seat.attemptedAt, seat.interval = true, now, max(interval, claudeLimitResetInterval)
+	seat.routinePending = true
+	seat.nextAttempt = now.Add(seat.interval)
+	seat.due = time.Time{}
+}
+
+// claudeLimitResetDueLocked reports whether base wants a reset read outside
+// its routine slots at now or later, and the earliest time it may start: the
+// first read of a new credential at once, the read after a claim elsewhere or
+// a short rate-limit backoff when due. It never comes within a minute of the
+// seat's last usage read, and the seat's first usage read is always routine.
+// After a reset read the seat owes its routine slot a usage read: a due read
+// that would hold that slot back waits until the routine read has started.
+// Callers hold m.mu.
+func (m *Manager) claudeLimitResetDueLocked(base *Auth, now time.Time) (time.Time, bool) {
+	routine := m.quotaPollSeats[base.ID]
+	if !strings.EqualFold(base.Provider, "claude") || routine == nil || routine.running || routine.epoch != base.RegistrationEpoch || routine.polledAt.IsZero() {
+		return time.Time{}, false
+	}
+	floor := routine.lastAttempt.Add(claudeQuotaMinimumPollInterval)
+	seat := m.limitResetSeats[base.ID]
+	due := floor
+	switch {
+	case seat == nil || seat.generation != base.CredentialGeneration():
+		return floor, true
+	case seat.running || seat.due.IsZero():
+		return time.Time{}, false
+	case seat.due.After(floor):
+		due = seat.due
+	}
+	start := due
+	if now.After(start) {
+		start = now
+	}
+	if seat.routinePending && routine.nextPoll.Before(start.Add(claudeQuotaMinimumPollInterval)) {
+		return time.Time{}, false
+	}
+	return due, true
+}
+
+// startDueClaudeLimitResetsRead starts base's reset read when one is due
+// outside the routine slots. It takes the fleet's next spaced start, so the
+// reads after a claim go out one at a time, and counts as the seat's latest
+// usage read, so its next routine read keeps the minute's spacing.
+func (m *Manager) startDueClaudeLimitResetsRead(ctx context.Context, cfg *internalconfig.Config, base *Auth, executor QuotaPoller, interval time.Duration, now time.Time) bool {
+	poller, ok := executor.(LimitResetsPoller)
+	if !ok || !strings.EqualFold(base.Provider, "claude") {
+		return false
+	}
+	m.mu.Lock()
+	if ctx.Err() != nil || m.runtimeConfig.Load() != cfg || !sameClaudeQuotaCredential(m.auths[base.ID], base) {
+		m.mu.Unlock()
+		return false
+	}
+	due, wanted := m.claudeLimitResetDueLocked(base, now)
+	if !wanted || now.Before(due) || now.Before(m.quotaNextStart) {
+		m.mu.Unlock()
+		return false
+	}
+	m.spaceClaudeQuotaReadsLocked(now)
+	m.quotaPollSeats[base.ID].lastAttempt = now
+	seat := m.claudeLimitResetSeatLocked(base)
+	beginClaudeLimitResetsRead(seat, interval, now)
+	m.mu.Unlock()
+	m.readClaudeLimitResets(ctx, cfg, base, poller, seat)
+	return true
+}
+
+// readClaudeLimitResets performs a started reset read in the background and
+// records its result while base is still the seat's credential.
+func (m *Manager) readClaudeLimitResets(ctx context.Context, cfg *internalconfig.Config, base *Auth, poller LimitResetsPoller, seat *claudeLimitResetPollSeat) {
 	go func() {
 		readCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		changes, stop := m.WatchAuthChanges(base.ID)
 		defer stop()
-		defer func() { m.mu.Lock(); seat.running = false; m.mu.Unlock() }()
+		defer func() {
+			m.mu.Lock()
+			seat.running = false
+			// A retry or a read the result left due needs the loop's next wake.
+			m.wakeClaudeQuotaPollLocked()
+			m.mu.Unlock()
+		}()
 		current := func() bool {
 			m.mu.RLock()
 			defer m.mu.RUnlock()
@@ -257,7 +454,6 @@ func (m *Manager) startClaudeLimitResetsPoll(ctx context.Context, cfg *internalc
 			}
 		}
 	}()
-	return true
 }
 
 func (m *Manager) recordClaudeLimitResets(ctx context.Context, cfg *internalconfig.Config, base *Auth, body json.RawMessage, errRead error, now time.Time) {
@@ -266,14 +462,7 @@ func (m *Manager) recordClaudeLimitResets(ctx context.Context, cfg *internalconf
 	if ctx.Err() != nil || m.runtimeConfig.Load() != cfg || !cfg.Claude.Quota.Enabled || !sameClaudeQuotaCredential(m.auths[base.ID], base) {
 		return
 	}
-	if m.limitResetSeats == nil {
-		m.limitResetSeats = make(map[string]*claudeLimitResetPollSeat)
-	}
-	seat := m.limitResetSeats[base.ID]
-	if seat == nil || seat.generation != base.CredentialGeneration() {
-		seat = &claudeLimitResetPollSeat{generation: base.CredentialGeneration()}
-		m.limitResetSeats[base.ID] = seat
-	}
+	seat := m.claudeLimitResetSeatLocked(base)
 	// A poll that began before the read the cache holds (a spend's after-read
 	// published meanwhile) changes only the read backoff.
 	older := seat.attemptedAt.Before(seat.observedFrom)
@@ -284,10 +473,14 @@ func (m *Manager) recordClaudeLimitResets(ctx context.Context, cfg *internalconf
 			message = fmt.Sprintf("reset status poll failed (HTTP %d)", statusError.StatusCode())
 			if statusError.StatusCode() == 429 {
 				seat.rateLimits++
-				// Do not retry the reset read in the next routine slot. Back off
-				// 30m, 1h, then at most 2h; last-good data remains marked stale.
-				backoff := claudeLimitResetInterval * time.Duration(1<<min(seat.rateLimits, 3))
-				seat.nextAttempt = now.Add(backoff)
+				// Last-good data remains marked stale until a read succeeds. A
+				// retry sooner than a full round is due outside the routine
+				// slots; a longer wait leaves the retry to the next slot after it.
+				wait := claudeLimitResetRetryWait(seat.rateLimits, errRead)
+				seat.nextAttempt = now.Add(wait)
+				if wait < claudeLimitResetInterval {
+					seat.due = seat.nextAttempt
+				}
 			}
 		}
 		if !older {
@@ -309,13 +502,10 @@ func (m *Manager) recordClaudeLimitResets(ctx context.Context, cfg *internalconf
 	seat.status, _ = json.Marshal(status)
 	seat.polledAt, seat.err = now, ""
 	// A claim another seat sent while this read was in flight may have spent
-	// a grant this read lists.
-	for _, grant := range status.Grants {
-		if claimedAt, claimed := seat.claimedAt[grant.ID]; claimed && claimedAt.After(seat.attemptedAt) {
-			seat.err = "a claim on a grant this seat also lists was sent from another seat while this read was in flight; the cached reset status awaits a fresh read"
-		}
+	// a grant this read lists: that grant stays capped, and a fresh read is due.
+	if settleClaudeResetClaims(seat, seat.attemptedAt, status) {
+		seat.due = now
 	}
-	seat.claimedAt = nil
 }
 
 // PublishClaudeResetSpendRead keeps the reset cache truthful after a claim of
@@ -324,55 +514,111 @@ func (m *Manager) recordClaudeLimitResets(ctx context.Context, cfg *internalconf
 // began later is kept. The after-read replaces the seat's observation, and a
 // failed after-read marks it stale, so a spent grant is never shown as fresh.
 // When the claim spent or may have spent (spent), every other seat whose
-// cached status lists the grant is marked stale too. A replaced credential's
-// own cache is left alone.
+// cached read lists the grant, or whose read in flight may list it, keeps its
+// read with that grant capped at what the claim left (nothing, until this
+// after-read shows otherwise) and has its own fresh read due at once. A
+// failed after-read makes the claim's own seat's read due a minute later. A
+// replaced credential's own cache is left alone. Pass
+// ErrClaudeResetAfterReadPending as errRead from the moment the claim's
+// outcome is known until the after-read returns.
 func (m *Manager) PublishClaudeResetSpendRead(base *Auth, grantID string, spent bool, startedAt time.Time, body json.RawMessage, errRead error) {
 	if m == nil || base == nil {
 		return
 	}
+	pending := errors.Is(errRead, ErrClaudeResetAfterReadPending)
+	var after *ClaudeLimitResets
+	if errRead == nil {
+		after, _ = ParseClaudeLimitResets(body)
+	}
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for id, other := range m.limitResetSeats {
-		if !spent || id == base.ID || other == nil {
-			continue
-		}
-		if !startedAt.Before(other.observedFrom) && claudeResetStatusListsGrant(other.status, grantID) {
-			other.err, other.observedFrom = "a claim on a grant this seat also lists was sent from another seat; the cached reset status awaits a fresh read", startedAt
-		}
-		if other.running && other.attemptedAt.Before(startedAt) {
-			// The seat's read in flight began before the claim: whatever it
-			// lists of the grant is checked when it publishes.
-			if other.claimedAt == nil {
-				other.claimedAt = make(map[string]time.Time)
-			}
-			other.claimedAt[grantID] = startedAt
-		}
+	if spent {
+		m.markClaudeResetClaimElsewhereLocked(base.ID, grantID, startedAt, after, pending, now)
 	}
 	if !sameClaudeQuotaCredential(m.auths[base.ID], base) {
 		return
 	}
-	seat := m.limitResetSeats[base.ID]
-	if seat == nil || seat.generation != base.CredentialGeneration() {
-		// The verified current credential has no entry yet: this read starts it.
-		if m.limitResetSeats == nil {
-			m.limitResetSeats = make(map[string]*claudeLimitResetPollSeat)
-		}
-		seat = &claudeLimitResetPollSeat{generation: base.CredentialGeneration()}
-		m.limitResetSeats[base.ID] = seat
-	}
+	// The verified current credential may have no entry yet: this read starts it.
+	seat := m.claudeLimitResetSeatLocked(base)
 	if startedAt.Before(seat.observedFrom) {
 		// A newer read is cached.
 		return
 	}
 	seat.observedFrom = startedAt
-	if errRead == nil {
-		if status, errParse := ParseClaudeLimitResets(body); errParse == nil {
-			seat.status, _ = json.Marshal(status)
-			seat.polledAt, seat.err = time.Now(), ""
-			return
+	if after != nil {
+		seat.status, _ = json.Marshal(after)
+		seat.polledAt, seat.err = now, ""
+		if settleClaudeResetClaims(seat, startedAt, after) {
+			seat.due = now
+			m.wakeClaudeQuotaPollLocked()
 		}
+		return
 	}
 	seat.err = "a claim was sent from this seat; the cached reset status awaits a fresh read"
+	if !pending {
+		// The failed after-read was itself a usage read of this seat.
+		seat.due = now.Add(claudeQuotaMinimumPollInterval)
+		m.wakeClaudeQuotaPollLocked()
+	}
+}
+
+// ErrClaudeResetAfterReadPending is what a spend publishes for its seat from
+// the moment its claim's outcome is known until the grants read after the
+// claim returns.
+var ErrClaudeResetAfterReadPending = errors.New("the grants read after the claim has not returned yet")
+
+// markClaudeResetClaimElsewhereLocked records, on every seat but the
+// claimer's, a claim on grantID whose outcome was known at startedAt. A seat
+// whose cached read began before then and lists the grant, or whose read in
+// flight began before then, holds the claim until a read that began after
+// it; one whose cached read lists the grant has its fresh read due at once.
+// after is the claimer's own after-read, when it returned: what it shows
+// left on the grant (nothing, until then) is the most the other seats show,
+// and never more than a seat's own read lists. Callers hold m.mu.
+func (m *Manager) markClaudeResetClaimElsewhereLocked(claimer, grantID string, startedAt time.Time, after *ClaudeLimitResets, pending bool, now time.Time) {
+	left := 0
+	if after != nil {
+		for _, grant := range after.Grants {
+			if grant.ID == grantID {
+				left = grant.ResetsLeft
+			}
+		}
+	}
+	marked := false
+	for id, other := range m.limitResetSeats {
+		if id == claimer || other == nil {
+			continue
+		}
+		claim, held := other.claims[grantID]
+		if !pending && held && claim.by == claimer && !claim.at.After(startedAt) {
+			// The claimer's after-read of a claim already marked here caps
+			// the count, unless this seat's own read already reflects it.
+			if !claim.settled {
+				claim.left = left
+				other.claims[grantID] = claim
+			}
+			continue
+		}
+		if held && claim.at.After(startedAt) {
+			// A later claim's mark stands.
+			continue
+		}
+		lists := !startedAt.Before(other.observedFrom) && claudeResetStatusListsGrant(other.status, grantID)
+		if !lists && !(other.running && other.attemptedAt.Before(startedAt)) {
+			continue
+		}
+		if other.claims == nil {
+			other.claims = make(map[string]claudeResetClaimElsewhere)
+		}
+		other.claims[grantID] = claudeResetClaimElsewhere{by: claimer, at: startedAt, left: left}
+		if lists {
+			other.due, marked = now, true
+		}
+	}
+	if marked {
+		m.wakeClaudeQuotaPollLocked()
+	}
 }
 
 // claudeResetStatusListsGrant reports whether a cached status lists grantID.

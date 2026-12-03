@@ -106,16 +106,23 @@ func (m *Manager) quotaPollLoop(ctx context.Context, interval time.Duration) {
 		}
 		seats := m.List()
 		// Oldest due slot first: a recurring early-sorting seat must not starve
-		// a fresh seat when jitter pushes a fleet rotation beyond a minute.
+		// a fresh seat when jitter pushes a fleet rotation beyond a minute. A
+		// reset read due outside the routine slots sorts by when it is due.
 		m.mu.RLock()
+		now := time.Now()
+		dueAt := make(map[string]time.Time, len(seats))
+		for _, auth := range seats {
+			var at time.Time
+			if seat := m.quotaPollSeats[auth.ID]; seat != nil {
+				at = seat.nextPoll
+			}
+			if due, wanted := m.claudeLimitResetDueLocked(auth, now); wanted && due.Before(at) {
+				at = due
+			}
+			dueAt[auth.ID] = at
+		}
 		sort.Slice(seats, func(i, j int) bool {
-			var left, right time.Time
-			if seat := m.quotaPollSeats[seats[i].ID]; seat != nil {
-				left = seat.nextPoll
-			}
-			if seat := m.quotaPollSeats[seats[j].ID]; seat != nil {
-				right = seat.nextPoll
-			}
+			left, right := dueAt[seats[i].ID], dueAt[seats[j].ID]
 			if left.Equal(right) {
 				return seats[i].ID < seats[j].ID
 			}
@@ -139,6 +146,12 @@ func (m *Manager) quotaPollLoop(ctx context.Context, interval time.Duration) {
 			}
 			poller, ok := executor.(QuotaPoller)
 			if !ok {
+				continue
+			}
+			// A reset read due now goes first and does not wait for the seat's
+			// routine slot, unless the seat owes that slot a routine read; it
+			// keeps the seat's and the fleet's spacing.
+			if m.startDueClaudeLimitResetsRead(ctx, cfg, auth, poller, interval, time.Now()) {
 				continue
 			}
 			finish, reserved := m.reserveClaudeQuotaPoll(ctx, cfg, auth, interval, time.Now())
@@ -209,6 +222,7 @@ func (m *Manager) nextClaudeQuotaPoll() time.Time {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var next time.Time
+	now := time.Now()
 	for _, auth := range m.auths {
 		if !quotaPollEligible(auth) {
 			continue
@@ -217,12 +231,17 @@ func (m *Manager) nextClaudeQuotaPoll() time.Time {
 		if _, ok := executor.(QuotaPoller); !ok {
 			continue
 		}
-		due := time.Now()
+		due := now
 		if seat := m.quotaPollSeats[auth.ID]; seat != nil {
 			if seat.running {
 				continue
 			}
 			due = seat.nextPoll
+			if _, resets := executor.(LimitResetsPoller); resets {
+				if resetDue, wanted := m.claudeLimitResetDueLocked(auth, now); wanted && resetDue.Before(due) {
+					due = resetDue
+				}
+			}
 			if floor := seat.lastAttempt.Add(claudeQuotaMinimumPollInterval); due.Before(floor) {
 				due = floor
 			}

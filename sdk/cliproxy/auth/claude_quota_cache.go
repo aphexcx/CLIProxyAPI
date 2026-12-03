@@ -201,7 +201,13 @@ func (m *Manager) reserveClaudeQuotaPoll(ctx context.Context, cfg *internalconfi
 	if seat.running || now.Before(seat.nextPoll) || now.Before(seat.lastAttempt.Add(claudeQuotaMinimumPollInterval)) || now.Before(m.quotaNextStart) {
 		return nil, false
 	}
-	// Spread a fleet's scheduled reads instead of bursting all seats on the minute.
+	m.spaceClaudeQuotaReadsLocked(now)
+	return m.startQuotaReadLocked(seat, auth, interval, now), true
+}
+
+// spaceClaudeQuotaReadsLocked spreads a fleet's usage reads, routine or not,
+// instead of bursting all seats on the minute. Callers hold m.mu.
+func (m *Manager) spaceClaudeQuotaReadsLocked(now time.Time) {
 	count := 0
 	for _, candidate := range m.auths {
 		if quotaPollEligible(candidate) {
@@ -210,7 +216,6 @@ func (m *Manager) reserveClaudeQuotaPoll(ctx context.Context, cfg *internalconfi
 	}
 	spacing := claudeQuotaMinimumPollInterval / time.Duration(max(count, 1))
 	m.quotaNextStart = now.Add(spacing + time.Duration(rand.Int64N(int64(spacing/10+1))))
-	return m.startQuotaReadLocked(seat, auth, interval, now), true
 }
 
 func (m *Manager) startQuotaReadLocked(seat *claudeQuotaPollSeat, auth *Auth, interval time.Duration, now time.Time) func() {

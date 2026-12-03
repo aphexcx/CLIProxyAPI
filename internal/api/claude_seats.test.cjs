@@ -13,22 +13,24 @@ function page(meter = { rule_enabled: true, since: '2026-11-26T19:25:44Z', days:
     replaceChildren() { this.children = []; }, focus() {}, setAttribute() {}
   });
   const elements = Object.fromEntries(['login', 'key', 'logout', 'seats', 'status', 'cache'].map(id => [id, element()]));
-  const timers = new Map();
-  let nextTimer = 0, responseStatus = 200, resetStatus = 200, calls = 0;
+  const timers = new Map(), timeouts = new Map();
+  let nextTimer = 0, responseStatus = 200, resetStatus = 200, calls = 0, resetFields = {};
   const context = vm.createContext({
     document: { getElementById: id => elements[id], createElement: element },
     setInterval(fn) { timers.set(++nextTimer, fn); return nextTimer; },
     clearInterval(id) { timers.delete(id); },
+    setTimeout(fn, ms) { timeouts.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout(id) { timeouts.delete(id); },
     fetch: async path => {
       calls++;
       const resets = path.endsWith('claude/limit-resets');
       if (responseStatus === 200 && path.endsWith('observability/claude-cache')) return { ok: true, status: 200, json: async () => meter };
       const code = responseStatus !== 200 ? responseStatus : resets ? resetStatus : 200;
-      return { ok: code === 200, status: code, json: async () => resets ? { seats: [{ name: 'Seat', credential_generation: '1:1', stale: false, age_seconds: 12, best_click_rank: 1, rank_reason: 'holder action only', cedar_ember: { eligible: true, grants: [{ id: 'fixture', resets_left: 2, usable_now: true }] } }] } : { files: [{ provider: 'claude', name: 'Seat', credential_generation: '1:1', auth_index: 'seat', claude_usage: { windows: {}, holds: [] } }] } };
+      return { ok: code === 200, status: code, json: async () => resets ? { seats: [{ name: 'Seat', credential_generation: '1:1', stale: false, age_seconds: 12, best_click_rank: 1, rank_reason: 'holder action only', cedar_ember: { eligible: true, grants: [{ id: 'fixture', resets_left: 2, usable_now: true }] }, ...resetFields }] } : { files: [{ provider: 'claude', name: 'Seat', credential_generation: '1:1', auth_index: 'seat', claude_usage: { windows: {}, holds: [] } }] } };
     }
   });
   vm.runInContext(script, context);
-  return { elements, timers, context, get calls() { return calls; }, reject(status) { responseStatus = status; }, failReset(status) { resetStatus = status; } };
+  return { elements, timers, timeouts, context, get calls() { return calls; }, reject(status) { responseStatus = status; }, failReset(status) { resetStatus = status; }, resetRow(fields) { resetFields = fields; } };
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -73,6 +75,31 @@ test('a failed reset refresh retains counts, advances age and suppresses recomme
   assert.match(retained, /102s ago · stale/);
   assert.match(retained, /not usable now/);
   assert.doesNotMatch(retained, /Best click/);
+});
+
+test('a provisional row keeps its rank, marked, shows the claimed grant spent, and is read again sooner', async () => {
+  const p = page();
+  p.resetRow({
+    provisional: true,
+    provisional_reason: 'a claim sent from another seat may have used a grant this seat also lists',
+    claimed_elsewhere: [{ grant_id: 'fixture', claimed_at: '2026-12-02T23:11:18Z', resets_left: 0 }],
+    cedar_ember: { eligible: true, grants: [{ id: 'fixture', resets_left: 0, usable_now: false }, { id: 'bonus', resets_left: 1, usable_now: true }] },
+  });
+  p.elements.key.value = 'fixture-key';
+  p.elements.login.onsubmit({ preventDefault() {} });
+  await settle();
+  const text = element => element.textContent + element.children.map(text).join(' ');
+  const shown = text(p.elements.seats);
+  assert.match(shown, /Resets: 1 · Best click #1 \(provisional\)/);
+  assert.match(shown, /Provisional: a claim sent from another seat/);
+  assert.match(shown, /fixture: 0 left · expires .* · not usable now · claimed from another seat/);
+  assert.match(shown, /bonus: 1 left · expires .* · usable now/);
+  assert.deepEqual([...p.timeouts.values()].map(timeout => timeout.ms), [15000]);
+  // A row that is no longer provisional leaves only the minute's refresh.
+  p.resetRow({});
+  await vm.runInContext('load()', p.context);
+  assert.equal(p.timeouts.size, 0);
+  assert.doesNotMatch(text(p.elements.seats), /provisional|Provisional/);
 });
 
 for (const status of [401, 403]) {
