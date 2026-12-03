@@ -418,6 +418,9 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestAnthropicToken(c)
 	case "codex":
 		h.RequestCodexToken(c)
+	case "codex-device":
+		// Codex sign-in by code. A hub without it answers provider_not_found below.
+		h.RequestCodexDeviceToken(c)
 	case "antigravity":
 		h.RequestAntigravityToken(c)
 	case "kimi":
