@@ -182,6 +182,35 @@ func TestClaudeWeekRolloverReportsLastObservationAndCountsSuccessfulRequests(t *
 	})
 }
 
+func TestClaudeRolloverUsesPeerObservationBeforeResetAcrossPartialReceipts(t *testing.T) {
+	for _, first := range []string{"Fable", "seven_day"} {
+		t.Run(first, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			now := time.Now()
+			reset := now.Add(24 * time.Hour)
+			before := map[string]QuotaWindow{
+				"seven_day": {Utilization: 84, ObservedAt: now, ResetsAt: reset},
+				"Fable":     {Utilization: 63, ObservedAt: now, ResetsAt: reset},
+			}
+			var measurement claudeWeekMeasurement
+			measurement.observe("test-seat", before)
+			next := QuotaWindow{ObservedAt: reset.Add(time.Second), ResetsAt: reset.Add(7 * 24 * time.Hour)}
+			measurement.observe("test-seat", map[string]QuotaWindow{first: next})
+			next.ObservedAt = next.ObservedAt.Add(time.Minute)
+			measurement.observe("test-seat", map[string]QuotaWindow{"seven_day": next, "Fable": next})
+			events := f.events("claude quota: observed window rollover")
+			if len(events) != 2 {
+				t.Fatalf("rollovers = %d", len(events))
+			}
+			for _, event := range events {
+				if event.Data["week_utilization"] != float64(84) || event.Data["fable_left_percent"] != float64(37) {
+					t.Errorf("rollover mixed periods: %+v", event.Data)
+				}
+			}
+		})
+	}
+}
+
 func TestClaudeSeatRoutingPerModel(t *testing.T) {
 	for _, path := range []string{"execute", "stream", "count"} {
 		t.Run(path, func(t *testing.T) {
@@ -249,6 +278,20 @@ func TestClaudeFableReserveFallsBackToOnlyReadySeatAndLogsReason(t *testing.T) {
 		if event.Data["reason"] != "fable_reserve_fallback" {
 			t.Errorf("fallback reason = %v", event.Data["reason"])
 		}
+	}
+}
+
+func TestClaudeFableReserveUsesRegisteredModelCasingForRoutingAndAccounting(t *testing.T) {
+	f := newSeatRoutingFixture(t, &FillFirstSelector{})
+	now := time.Now()
+	f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+	got := f.request(t, "case-variant", strings.ToUpper(quotaFable), "", "execute")
+	if got != f.ids[0] {
+		t.Errorf("Fable variant routed to %s, want ranked Fable seat %s", got, f.ids[0])
+	}
+	snapshot, _ := f.m.ClaudeQuotaCached(got)
+	if snapshot.WeekRequests != (ClaudeWeekRequests{Fable: 1}) {
+		t.Errorf("Fable variant counts = %+v", snapshot.WeekRequests)
 	}
 }
 
