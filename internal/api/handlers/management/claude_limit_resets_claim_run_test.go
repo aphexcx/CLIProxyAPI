@@ -69,7 +69,11 @@ func TestLimitResetsKeepSharingSeatsRankedThroughARunOfClaims(t *testing.T) {
 				rows := readResetRows(t, h)
 				for _, name := range others {
 					if quota, _ := m.ClaudeQuotaCached(name); quota.Stale {
-						t.Fatalf("press %d, t+%s: %s usage reads stale (%s)", press, at, name, quota.Status)
+						age := "never read"
+						if quota.AgeSeconds != nil {
+							age = (time.Duration(*quota.AgeSeconds) * time.Second).String() + " old"
+						}
+						t.Fatalf("press %d, t+%s: %s usage reads stale (%s)", press, at, name, age)
 					}
 					if row := rows[name+".json"]; row.Rank == nil {
 						t.Fatalf("press %d, t+%s: %s lost its rank: %+v", press, at, name, row)
