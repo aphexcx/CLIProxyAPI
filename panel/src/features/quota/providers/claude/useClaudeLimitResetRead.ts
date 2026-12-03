@@ -12,9 +12,9 @@ import {
 
 /**
  * A card's row of the hub's cached reset read, through the one cached GET for
- * all cards, refreshed each minute, and sooner while the row is provisional.
- * A failed refresh keeps the row it had, so its numbers stay on screen marked
- * stale.
+ * all cards, refreshed each minute, and sooner while any seat in the answer is
+ * provisional, so every card ranks from the same answer. A failed refresh
+ * keeps the row it had, so its numbers stay on screen marked stale.
  */
 export function useClaudeLimitResetRead(name: string, generation?: string) {
   const [result, setResult] = useState<{
@@ -49,7 +49,7 @@ export function useClaudeLimitResetRead(name: string, generation?: string) {
             credentialRevision,
           });
           clearTimeout(soon);
-          if (seat?.provisional)
+          if (response.seats.some((other) => other.provisional))
             soon = setTimeout(() => void load(), CLAUDE_LIMIT_RESETS_PROVISIONAL_TTL_MS);
         }
       } catch {
