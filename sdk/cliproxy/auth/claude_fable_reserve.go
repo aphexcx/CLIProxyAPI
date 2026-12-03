@@ -57,7 +57,10 @@ func (m *Manager) fableReserve(ctx context.Context, auth *Auth, quota internalco
 		r.Reason = "fable_at_cap"
 		return r, time.Time{}
 	}
-	if *r.WeekLeft > r.WeekThreshold || *r.FableLeft-*r.WeekLeft < r.MarginThreshold {
+	// Allow two float64 steps at 100% for roundoff in the remaining percentages and their difference.
+	const percentRoundoff = 2 * 0x1p-46
+	margin := *r.FableLeft - *r.WeekLeft
+	if *r.WeekLeft-r.WeekThreshold > percentRoundoff || margin <= 0 || r.MarginThreshold-margin > percentRoundoff {
 		r.Reason = "outside_thresholds"
 		return r, time.Time{}
 	}

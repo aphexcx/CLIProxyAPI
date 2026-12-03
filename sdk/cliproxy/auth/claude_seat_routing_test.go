@@ -237,6 +237,32 @@ func (f *seatRoutingFixture) reserveFigures(weekUsed, fableUsed float64, observe
 		}, observed)
 }
 
+func TestClaudeFableReserveIncludesDecimalThresholdBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		weekUsed, fableUsed, weekThreshold float64
+		reserved                           bool
+	}{
+		{"ExactMargin", 80.1, 60.1, 20, true},
+		{"ExactWeeklyThreshold", 80.1, 50, 19.9, true},
+		{"BelowMargin", 80.1, 60.10000001, 20, false},
+		{"AboveWeeklyThreshold", 80.09999999, 50, 19.9, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			cfg := f.m.runtimeConfig.Load().(*config.Config).CloneForRuntime()
+			cfg.Claude.Quota.FableReserveWeekLeftPercent = new(tc.weekThreshold)
+			f.m.SetConfig(cfg)
+			now := time.Now()
+			f.reserveFigures(tc.weekUsed, tc.fableUsed, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+			view, ok := f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || view.Reserved != tc.reserved {
+				t.Errorf("reserve = %v (%s), want %v", view.Reserved, view.Reason, tc.reserved)
+			}
+		})
+	}
+}
+
 func TestClaudeFableReserveOutranksWarmBindingAndQuotaRankForNonFable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newSeatRoutingFixture(t, &FillFirstSelector{})
