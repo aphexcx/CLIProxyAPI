@@ -18,13 +18,22 @@ import (
 )
 
 // sharingSeatsPoller answers made-up seats' routine and reset reads from
-// recorded bodies. Reset reads wait at gate while it is set.
+// recorded bodies, and logs each read as it starts. Reset reads wait at gate
+// while it is set.
 type sharingSeatsPoller struct {
 	coreauth.ProviderExecutor
 	mu     sync.Mutex
 	fable  map[string]float64
 	bodies map[string]string
 	gate   chan struct{}
+	reads  []sharingSeatRead
+}
+
+// sharingSeatRead is one usage request: a seat's routine read, or its reset read.
+type sharingSeatRead struct {
+	seat  string
+	reset bool
+	at    time.Time
 }
 
 func (*sharingSeatsPoller) Identifier() string { return "claude" }
@@ -32,11 +41,13 @@ func (*sharingSeatsPoller) Identifier() string { return "claude" }
 func (p *sharingSeatsPoller) PollQuota(_ context.Context, auth *coreauth.Auth) (map[string]coreauth.QuotaWindow, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.reads = append(p.reads, sharingSeatRead{seat: auth.ID, at: time.Now()})
 	return map[string]coreauth.QuotaWindow{"Fable": {Utilization: p.fable[auth.ID], ResetsAt: time.Now().Add(time.Hour), ObservedAt: time.Now()}}, nil
 }
 
 func (p *sharingSeatsPoller) PollLimitResets(_ context.Context, auth *coreauth.Auth) (json.RawMessage, error) {
 	p.mu.Lock()
+	p.reads = append(p.reads, sharingSeatRead{seat: auth.ID, reset: true, at: time.Now()})
 	gate := p.gate
 	p.mu.Unlock()
 	if gate != nil {

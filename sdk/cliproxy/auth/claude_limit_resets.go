@@ -350,27 +350,37 @@ func beginClaudeLimitResetsRead(seat *claudeLimitResetPollSeat, interval time.Du
 }
 
 // claudeLimitResetDueLocked reports whether base wants a reset read outside
-// its routine slots, and the earliest time it may start: the first read of a
-// new credential at once, the read after a claim elsewhere or a short
-// rate-limit backoff when due. It never comes within a minute of the seat's
-// last usage read, and the seat's first usage read is always routine. Callers
-// hold m.mu.
-func (m *Manager) claudeLimitResetDueLocked(base *Auth) (time.Time, bool) {
+// its routine slots at now or later, and the earliest time it may start: the
+// first read of a new credential at once, the read after a claim elsewhere or
+// a short rate-limit backoff when due. It never comes within a minute of the
+// seat's last usage read, and the seat's first usage read is always routine.
+// After a reset read the seat owes its routine slot a usage read: a due read
+// that would hold that slot back waits until the routine read has started.
+// Callers hold m.mu.
+func (m *Manager) claudeLimitResetDueLocked(base *Auth, now time.Time) (time.Time, bool) {
 	routine := m.quotaPollSeats[base.ID]
 	if !strings.EqualFold(base.Provider, "claude") || routine == nil || routine.running || routine.epoch != base.RegistrationEpoch || routine.polledAt.IsZero() {
 		return time.Time{}, false
 	}
 	floor := routine.lastAttempt.Add(claudeQuotaMinimumPollInterval)
 	seat := m.limitResetSeats[base.ID]
+	due := floor
 	switch {
 	case seat == nil || seat.generation != base.CredentialGeneration():
 		return floor, true
 	case seat.running || seat.due.IsZero():
 		return time.Time{}, false
 	case seat.due.After(floor):
-		return seat.due, true
+		due = seat.due
 	}
-	return floor, true
+	start := due
+	if now.After(start) {
+		start = now
+	}
+	if seat.routinePending && routine.nextPoll.Before(start.Add(claudeQuotaMinimumPollInterval)) {
+		return time.Time{}, false
+	}
+	return due, true
 }
 
 // startDueClaudeLimitResetsRead starts base's reset read when one is due
@@ -387,7 +397,7 @@ func (m *Manager) startDueClaudeLimitResetsRead(ctx context.Context, cfg *intern
 		m.mu.Unlock()
 		return false
 	}
-	due, wanted := m.claudeLimitResetDueLocked(base)
+	due, wanted := m.claudeLimitResetDueLocked(base, now)
 	if !wanted || now.Before(due) || now.Before(m.quotaNextStart) {
 		m.mu.Unlock()
 		return false
