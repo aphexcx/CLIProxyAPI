@@ -95,10 +95,12 @@ func TestLimitResetsKeepSharingSeatsRankedThroughARunOfClaims(t *testing.T) {
 			}
 			last[read.seat] = read.at
 		}
-		// A seat's read slot is a minute, stretched by the fleet's spacing of
-		// up to a tenth (four seats share each minute); one reset read between
-		// two routine reads puts them two slots apart.
-		const routineSpan = 2 * (time.Minute + time.Minute/10)
+		// A seat's read slot is a minute, stretched by the fleet's spacing
+		// jitter of up to a tenth (four seats share each minute) and by a
+		// routine read's own jitter of up to 5 seconds, which can leave a fleet
+		// slot idle. One reset read between two routine reads puts them two
+		// slots apart.
+		const routineSpan = 2 * (time.Minute + time.Minute/10 + 5*time.Second)
 		for _, name := range others {
 			var routine []time.Time
 			resetsInARow := 0
