@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,6 +56,26 @@ type codexDeviceTokenResponse struct {
 	CodeChallenge     string `json:"code_challenge"`
 }
 
+// ErrCodexDeviceCodeExpired reports that nobody entered the code before it expired.
+var ErrCodexDeviceCodeExpired = errors.New("codex device authentication timed out after 15 minutes")
+
+// CodexDeviceCode is the one-time code OpenAI issued for a Codex sign-in by code.
+// UserCode and DeviceAuthID together finish the sign-in, so neither belongs in a log line or an error.
+type CodexDeviceCode struct {
+	DeviceAuthID    string
+	UserCode        string
+	VerificationURL string
+	Interval        time.Duration
+	ExpiresIn       time.Duration
+}
+
+// CodexDeviceGrant is OpenAI's answer once the code was entered: an authorization code and its PKCE pair.
+type CodexDeviceGrant struct {
+	AuthorizationCode string
+	CodeVerifier      string
+	CodeChallenge     string
+}
+
 func shouldUseCodexDeviceFlow(opts *LoginOptions) bool {
 	if opts == nil || opts.Metadata == nil {
 		return false
@@ -69,7 +90,40 @@ func (a *CodexAuthenticator) loginWithDeviceFlow(ctx context.Context, cfg *confi
 
 	httpClient := util.SetProxy(&cfg.SDKConfig, &http.Client{})
 
-	userCodeResp, err := requestCodexDeviceUserCode(ctx, httpClient)
+	device, err := RequestCodexDeviceCode(ctx, httpClient)
+	if err != nil {
+		return nil, err
+	}
+
+	fmt.Println("Starting Codex device authentication...")
+	fmt.Printf("Codex device URL: %s\n", device.VerificationURL)
+	fmt.Printf("Codex device code: %s\n", device.UserCode)
+
+	if !opts.NoBrowser {
+		if !browser.IsAvailable() {
+			log.Warn("No browser available; please open the device URL manually")
+		} else if errOpen := browser.OpenURL(device.VerificationURL); errOpen != nil {
+			log.Warnf("Failed to open browser automatically: %v", errOpen)
+		}
+	}
+
+	grant, err := PollCodexDeviceGrant(ctx, httpClient, device)
+	if err != nil {
+		return nil, err
+	}
+
+	authSvc := codex.NewCodexAuth(cfg)
+	authBundle, err := ExchangeCodexDeviceGrant(ctx, authSvc, grant)
+	if err != nil {
+		return nil, err
+	}
+
+	return a.buildAuthRecord(authSvc, authBundle)
+}
+
+// RequestCodexDeviceCode asks OpenAI for a one-time code. It prints and logs nothing.
+func RequestCodexDeviceCode(ctx context.Context, client *http.Client) (*CodexDeviceCode, error) {
+	userCodeResp, err := requestCodexDeviceUserCode(ctx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -83,47 +137,55 @@ func (a *CodexAuthenticator) loginWithDeviceFlow(ctx context.Context, cfg *confi
 		return nil, fmt.Errorf("codex device flow did not return required fields")
 	}
 
-	pollInterval := parseCodexDevicePollInterval(userCodeResp.Interval)
+	return &CodexDeviceCode{
+		DeviceAuthID:    deviceAuthID,
+		UserCode:        deviceCode,
+		VerificationURL: codexDeviceVerificationURL,
+		Interval:        parseCodexDevicePollInterval(userCodeResp.Interval),
+		ExpiresIn:       codexDeviceTimeout,
+	}, nil
+}
 
-	fmt.Println("Starting Codex device authentication...")
-	fmt.Printf("Codex device URL: %s\n", codexDeviceVerificationURL)
-	fmt.Printf("Codex device code: %s\n", deviceCode)
-
-	if !opts.NoBrowser {
-		if !browser.IsAvailable() {
-			log.Warn("No browser available; please open the device URL manually")
-		} else if errOpen := browser.OpenURL(codexDeviceVerificationURL); errOpen != nil {
-			log.Warnf("Failed to open browser automatically: %v", errOpen)
-		}
+// PollCodexDeviceGrant waits until the code is entered, for at most 15 minutes,
+// and returns ErrCodexDeviceCodeExpired after that. It prints and logs nothing.
+func PollCodexDeviceGrant(ctx context.Context, client *http.Client, device *CodexDeviceCode) (*CodexDeviceGrant, error) {
+	if device == nil {
+		return nil, fmt.Errorf("codex device code is required")
 	}
-
-	tokenResp, err := pollCodexDeviceToken(ctx, httpClient, deviceAuthID, deviceCode, pollInterval)
+	tokenResp, err := pollCodexDeviceToken(ctx, client, device.DeviceAuthID, device.UserCode, device.Interval)
 	if err != nil {
 		return nil, err
 	}
 
-	authCode := strings.TrimSpace(tokenResp.AuthorizationCode)
-	codeVerifier := strings.TrimSpace(tokenResp.CodeVerifier)
-	codeChallenge := strings.TrimSpace(tokenResp.CodeChallenge)
-	if authCode == "" || codeVerifier == "" || codeChallenge == "" {
+	grant := &CodexDeviceGrant{
+		AuthorizationCode: strings.TrimSpace(tokenResp.AuthorizationCode),
+		CodeVerifier:      strings.TrimSpace(tokenResp.CodeVerifier),
+		CodeChallenge:     strings.TrimSpace(tokenResp.CodeChallenge),
+	}
+	if grant.AuthorizationCode == "" || grant.CodeVerifier == "" || grant.CodeChallenge == "" {
 		return nil, fmt.Errorf("codex device flow token response missing required fields")
 	}
+	return grant, nil
+}
 
-	authSvc := codex.NewCodexAuth(cfg)
+// ExchangeCodexDeviceGrant trades an entered code's grant for tokens through authSvc. It prints nothing.
+func ExchangeCodexDeviceGrant(ctx context.Context, authSvc *codex.CodexAuth, grant *CodexDeviceGrant) (*codex.CodexAuthBundle, error) {
+	if authSvc == nil || grant == nil {
+		return nil, fmt.Errorf("codex device grant is required")
+	}
 	authBundle, err := authSvc.ExchangeCodeForTokensWithRedirect(
 		ctx,
-		authCode,
+		grant.AuthorizationCode,
 		codexDeviceTokenExchangeRedirectURI,
 		&codex.PKCECodes{
-			CodeVerifier:  codeVerifier,
-			CodeChallenge: codeChallenge,
+			CodeVerifier:  grant.CodeVerifier,
+			CodeChallenge: grant.CodeChallenge,
 		},
 	)
 	if err != nil {
 		return nil, codex.NewAuthenticationError(codex.ErrCodeExchangeFailed, err)
 	}
-
-	return a.buildAuthRecord(authSvc, authBundle)
+	return authBundle, nil
 }
 
 func requestCodexDeviceUserCode(ctx context.Context, client *http.Client) (*codexDeviceUserCodeResponse, error) {
@@ -174,7 +236,7 @@ func pollCodexDeviceToken(ctx context.Context, client *http.Client, deviceAuthID
 
 	for {
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("codex device authentication timed out after 15 minutes")
+			return nil, ErrCodexDeviceCodeExpired
 		}
 
 		body, err := json.Marshal(codexDeviceTokenRequest{
