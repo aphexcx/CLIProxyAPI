@@ -193,6 +193,7 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 	}
 	var selected *Auth
 	reason := "new_client"
+	auths, reserveFallback, previousReserved := s.preferSeatsOutsideFableReserve(ctx, auths, model, previous.authID, opts, now)
 	if hadBinding {
 		if now.Before(previous.expiresAt) {
 			for _, auth := range auths {
@@ -203,7 +204,11 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 			}
 			reason = "cache_warm"
 			if selected == nil {
-				reason = s.moveReason(ctx, previous.authID, model, opts, now)
+				if previousReserved {
+					reason = "fable_reserve"
+				} else {
+					reason = s.moveReason(ctx, previous.authID, model, opts, now)
+				}
 			}
 		} else {
 			reason = "cache_expired"
@@ -345,12 +350,50 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 		}
 	}
 	countKey := claudeSeatCountKey{authID: selected.ID, model: canonicalModelKey(model)}
+	if reserveFallback {
+		reason = "fable_reserve_fallback"
+	}
 	routing.counts[countKey]++
 	_, limited := s.scarceModelAvailability(ctx, selected, model, opts, now)
 	log.WithFields(log.Fields{"provider": "claude", "model": countKey.model, "client_hash": key,
 		"auth_index": index, "request_count": routing.counts[countKey], "reason": reason, "placement": placement,
 		"scarce_model_limited": limited}).Info("claude routing: request")
 	return selected, nil
+}
+
+// Apply the reserve to the ready pool before warm/parent affinity and quota
+// rank. If every ready seat is reserved, the original pool remains available.
+func (s *claudeSeatSelector) preferSeatsOutsideFableReserve(ctx context.Context, auths []*Auth, model, previous string, opts cliproxyexecutor.Options, now time.Time) ([]*Auth, bool, bool) {
+	cfg, _ := s.manager.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil || !cfg.Claude.Quota.Enabled {
+		return auths, false, false
+	}
+	quota := cfg.Claude.Quota.WithDefaults()
+	var available []*Auth
+	previousReserved := false
+	for i, auth := range auths {
+		reserved := false
+		if !claudeFableModel(quota, s.manager.selectionModelForAuth(auth, model)) {
+			view, _ := s.manager.fableReserve(ctx, auth, quota, now, opts.Headers)
+			reserved = view.Reserved
+		}
+		if reserved {
+			if available == nil {
+				available = make([]*Auth, 0, len(auths)-1)
+				available = append(available, auths[:i]...)
+			}
+			previousReserved = previousReserved || auth.ID == previous
+		} else if available != nil {
+			available = append(available, auth)
+		}
+	}
+	if available == nil {
+		return auths, false, false
+	}
+	if len(available) == 0 {
+		return auths, true, false
+	}
+	return available, false, previousReserved
 }
 
 // Keep configured parent and prefix identities while letting cache lifetime and

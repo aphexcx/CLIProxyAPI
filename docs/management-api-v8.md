@@ -225,6 +225,24 @@ file priority; selection uses their sum. One eligible seat receives rank 1,
 ordered by its earliest usable governed reset, then seven-day reset and filename.
 Stale windows whose reset has passed are not ranked until a fresh usage read.
 
+For Claude OAuth seats, `quota.fable_reserve` includes `reserved`, `since` (the start
+of the current observed reserve, or null), `reason`, `week_left_percent`,
+`fable_left_percent`, `week_left_threshold_percent`, and `margin_threshold_percent`.
+The remaining percentages are null when either measurement is missing or stale.
+The default reserve begins at 20% or less of the week remaining when Fable has
+at least 20 percentage points more left and both resets are over an hour away.
+Set either threshold to zero to disable it. A seat must have a ready Fable model.
+New and warm non-Fable requests move to another ready seat when possible.
+If all ready seats are reserved, routing retains the original pool and logs
+`fable_reserve_fallback`.
+
+With the quota guard enabled, `quota.week_requests` counts successful `fable`
+and `non_fable` generation requests observed by this process since its start
+or the last observed weekly reset. Token-count calls are excluded. Usage polls
+and response headers that first show a rollover log the preceding available
+utilization and reset times, unused Fable percentage, and, at a weekly rollover,
+the two request counts. These in-memory measurements start with deployment.
+
 Guard holds appear in `cooldowns[]` with scope `model` and reason `quota_cap`.
 They expire at `resets_at`; `/routing/cooldown/reset` clears them immediately,
 and a later usage poll may restore a hold if the window remains full.

@@ -726,6 +726,11 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			if quota.v8 && h.authManager != nil {
+				if reserve, ok := h.authManager.ClaudeFableReserveStatus(auth.ID); ok {
+					entry["quota"].(gin.H)["fable_reserve"] = reserve
+				}
+			}
 			// Null means no reset was ever spent through this hub.
 			history := quota.claudeResetHistory
 			if history == nil {

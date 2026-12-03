@@ -286,6 +286,42 @@ func TestFableReserveLeavesCodexSelectionUnchanged(t *testing.T) {
 	}
 }
 
+func TestClaudeFableReserveReleasesOnDisabledPolicyOrUnavailableFableModel(t *testing.T) {
+	for _, which := range []string{"GuardOff", "ZeroWeekThreshold", "ZeroMarginThreshold", "BlockedFable", "NoRegisteredFable"} {
+		t.Run(which, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			now := time.Now()
+			f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+			view, ok := f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || !view.Reserved {
+				t.Fatal("expected initial reserve")
+			}
+			cfg := f.m.runtimeConfig.Load().(*config.Config).CloneForRuntime()
+			switch which {
+			case "GuardOff":
+				cfg.Claude.Quota.Enabled = false
+			case "ZeroWeekThreshold":
+				cfg.Claude.Quota.FableReserveWeekLeftPercent = new(float64)
+			case "ZeroMarginThreshold":
+				cfg.Claude.Quota.FableReserveMarginPercent = new(float64)
+			case "BlockedFable":
+				a, _ := f.m.GetByID(f.ids[0])
+				a.ModelStates = map[string]*ModelState{quotaFable: {Status: StatusDisabled}}
+				if _, err := f.m.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			case "NoRegisteredFable":
+				registry.GetGlobalRegistry().RegisterClient(f.ids[0], "claude", []*registry.ModelInfo{{ID: seatOpus}})
+			}
+			f.m.SetConfig(cfg)
+			view, ok = f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || view.Reserved || view.Since != nil {
+				t.Errorf("reserve after change = %+v", view)
+			}
+		})
+	}
+}
+
 func TestClaudeSeatRoutingFallbackAndCounts(t *testing.T) {
 	f := newSeatRoutingFixture(t, &RoundRobinSelector{})
 	f.quota(t, f.ids[0], 10)

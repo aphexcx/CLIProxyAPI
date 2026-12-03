@@ -34,7 +34,7 @@ func TestV8CredentialsShowFableReserveSinceFiguresThresholdsAndWeekRequests(t *t
 				"Fable":     {Utilization: 63, ResetsAt: now.Add(24 * time.Hour), ObservedAt: now},
 			}},
 		})
-		h := NewHandlerWithoutConfigFilePath(cfg, m)
+		h := &Handler{cfg: cfg, authManager: m}
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil)

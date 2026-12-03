@@ -30,20 +30,21 @@ func (m *Manager) wakeClaudeQuotaPollLocked() {
 }
 
 type claudeQuotaPollSeat struct {
-	measurement claudeWeekMeasurement
-	lastAttempt time.Time
-	nextPoll    time.Time
-	polledAt    time.Time
-	running     bool
-	queued      bool
-	epoch       uint64
-	polls       uint64
-	rateLimits  uint64
-	lastStatus  int
-	interval    time.Duration
-	jitter      time.Duration
-	usage       json.RawMessage
-	lastFailed  bool
+	fableReserve claudeFableReservePeriod
+	measurement  claudeWeekMeasurement
+	lastAttempt  time.Time
+	nextPoll     time.Time
+	polledAt     time.Time
+	running      bool
+	queued       bool
+	epoch        uint64
+	polls        uint64
+	rateLimits   uint64
+	lastStatus   int
+	interval     time.Duration
+	jitter       time.Duration
+	usage        json.RawMessage
+	lastFailed   bool
 }
 
 // ClaudeQuotaSnapshot contains only runtime usage, never credential material.

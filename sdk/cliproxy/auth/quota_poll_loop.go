@@ -489,6 +489,7 @@ func (m *Manager) applyClaudeQuotaUsageSnapshot(ctx context.Context, cfg *intern
 	changed := m.reconcileClaudeQuotaHoldsLocked(auth, cfg, fresh, nil, now)
 	setQuotaUsagePolicy(auth, cfg)
 	changed = clearContradictedQuotaCooldowns(auth, now) || changed
+	m.observeFableReserveLocked(auth, cfg, now)
 	auth.Generation++
 	auth.UpdatedAt = now
 	snapshots := m.recomputeClaudeQuotaRanksLocked(cfg, now)
@@ -887,6 +888,9 @@ func (m *Manager) updateClaudeQuotaConfig(previous, cfg *internalconfig.Config) 
 				seat.measurement = claudeWeekMeasurement{}
 			}
 			delete(m.limitResetSeats, auth.ID)
+		}
+		if strings.EqualFold(auth.Provider, "claude") {
+			m.observeFableReserveLocked(auth, cfg, now)
 		}
 	}
 	snapshots = append(snapshots, m.recomputeClaudeQuotaRanksLocked(cfg, now)...)

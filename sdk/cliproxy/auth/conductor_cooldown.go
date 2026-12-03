@@ -2631,8 +2631,12 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		if reportedQuotaFailure {
 			m.requestQuotaPollAfterFailureLocked(auth, now)
 		}
-		if quotaWasEligible != claudeQuotaEligible(auth) {
+		eligibilityChanged := quotaWasEligible != claudeQuotaEligible(auth)
+		if eligibilityChanged {
 			m.notifyAuthChangeLocked(auth.ID)
+		}
+		if cfg != nil && strings.EqualFold(auth.Provider, "claude") && (observeClaudeQuota || eligibilityChanged) {
+			m.observeFableReserveLocked(auth, cfg, now)
 		}
 		_ = m.persistLocked(ctx, auth)
 		authSnapshot = auth.Clone()
