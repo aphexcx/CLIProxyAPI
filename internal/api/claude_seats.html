@@ -37,7 +37,7 @@ const logout = document.getElementById('logout');
 const seats = document.getElementById('seats');
 const status = document.getElementById('status');
 const cache = document.getElementById('cache');
-let key = '', timer, revision = 0, loading = false;
+let key = '', timer, soon, revision = 0, loading = false;
 let lastFiles = [], lastResets = { seats: [] }, resetReadAt = 0;
 const node = (tag, text, parent, className) => {
   const element = document.createElement(tag);
@@ -70,14 +70,15 @@ function render(files, resets) {
     const grants = reset?.cedar_ember?.grants || [];
     const column = node('div', undefined, card, 'resets');
     column.title = resets.ranking_rule || '';
-    node('strong', 'Resets: ' + (reset?.cedar_ember?.eligible ? grants.reduce((sum, grant) => sum + grant.resets_left, 0) : '—') + (reset?.cedar_ember?.eligible && reset.best_click_rank && !reset.stale ? ' · Best click #' + reset.best_click_rank : ''), column);
+    node('strong', 'Resets: ' + (reset?.cedar_ember?.eligible ? grants.reduce((sum, grant) => sum + grant.resets_left, 0) : '—') + (reset?.cedar_ember?.eligible && reset.best_click_rank && !reset.stale ? ' · Best click #' + reset.best_click_rank + (reset.provisional ? ' (provisional)' : '') : ''), column);
     node('div', reset?.error || reset?.rank_reason || 'Reset status unavailable', column);
+    if (reset?.provisional && !reset.stale) node('div', 'Provisional: ' + (reset.provisional_reason || 'a claim sent from another seat may have used a grant this seat also lists'), column);
     if (reset?.cedar_ember?.eligible === false && reset.cedar_ember.ineligible_reason) {
       const reason = reset.cedar_ember.ineligible_reason;
       node('div', reason === 'surface' ? 'Not visible on this surface' : 'Ineligible: ' + reason, column);
     }
     if (reset?.age_seconds != null) node('small', 'Last good read: ' + reset.age_seconds + 's ago' + (reset.stale ? ' · stale' : ''), column);
-    for (const grant of grants) node('div', (grant.label || grant.id) + ': ' + grant.resets_left + ' left · expires ' + date(grant.ends_at) + ' · ' + (!reset.stale && reset.cedar_ember.eligible && grant.usable_now ? 'usable now' : 'not usable now'), column);
+    for (const grant of grants) node('div', (grant.label || grant.id) + ': ' + grant.resets_left + ' left · expires ' + date(grant.ends_at) + ' · ' + (!reset.stale && reset.cedar_ember.eligible && grant.usable_now ? 'usable now' : 'not usable now') + ((reset.claimed_elsewhere || []).some(claim => claim.grant_id === grant.id) ? ' · claimed from another seat' : ''), column);
     const usage = file.claude_usage;
     if (!usage) { node('p', 'Cached usage is unavailable for this credential.', card); continue; }
     node('p', usage.polled_at ? 'Last successful poll: ' + date(usage.polled_at) + ' · ' + usage.age_seconds + 's ago' : 'Not polled yet', card, 'muted');
@@ -145,6 +146,9 @@ async function load() {
     lastFiles = data.files || []; lastResets = resets; resetReadAt = Date.now();
     render(lastFiles, lastResets);
     renderCache(meter);
+    // A provisional row's fresh read is due at once: look again sooner.
+    clearTimeout(soon);
+    if ((lastResets.seats || []).some(seat => seat.provisional)) soon = setTimeout(load, 15000);
     login.hidden = true; logout.hidden = false;
     status.textContent = 'Updated ' + new Date().toLocaleTimeString();
     return true;
@@ -162,10 +166,10 @@ async function load() {
 }
 login.onsubmit = event => {
   event.preventDefault(); revision++; key = keyInput.value; keyInput.value = '';
-  clearInterval(timer); void load(); timer = setInterval(load, 60000);
+  clearInterval(timer); clearTimeout(soon); void load(); timer = setInterval(load, 60000);
 };
 function lockView(message = '') {
-  revision++; key = ''; keyInput.value = ''; clearInterval(timer); seats.replaceChildren(); cache.replaceChildren(); status.textContent = message;
+  revision++; key = ''; keyInput.value = ''; clearInterval(timer); clearTimeout(soon); seats.replaceChildren(); cache.replaceChildren(); status.textContent = message;
   lastFiles = []; lastResets = { seats: [] }; resetReadAt = 0;
   login.hidden = false; logout.hidden = true; keyInput.focus();
 }

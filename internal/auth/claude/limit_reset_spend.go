@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/resetclaim"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -111,10 +112,14 @@ func (o *ClaudeAuth) fetchLimitResetSpendJSON(ctx context.Context, endpoint, acc
 	}()
 	body, errRead := readClaudeOAuthResponseBody(resp)
 	if errRead != nil {
-		return nil, &controlPlaneHTTPError{resp.StatusCode, fmt.Errorf("read Claude %s response: %w", label, errRead)}
+		return nil, &controlPlaneHTTPError{status: resp.StatusCode, err: fmt.Errorf("read Claude %s response: %w", label, errRead)}
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &controlPlaneHTTPError{resp.StatusCode, fmt.Errorf("fetch Claude %s failed with status %d", label, resp.StatusCode)}
+		return nil, &controlPlaneHTTPError{
+			status:     resp.StatusCode,
+			err:        fmt.Errorf("fetch Claude %s failed with status %d", label, resp.StatusCode),
+			retryAfter: controlPlaneRetryAfter(resp.Header, time.Now()),
+		}
 	}
 	return body, nil
 }

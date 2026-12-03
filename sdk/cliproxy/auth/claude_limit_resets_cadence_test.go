@@ -135,8 +135,9 @@ func TestLimitResetsShareSpacedSlotsAndBackOff429(t *testing.T) {
 		synctest.Wait()
 		<-time.After(65 * time.Minute)
 		synctest.Wait()
-		var previous, lastReset time.Time
-		resets, routines := 0, 0
+		var previous time.Time
+		var resets []time.Time
+		routines := 0
 		for len(p.attempts) > 0 {
 			attempt := <-p.attempts
 			if !previous.IsZero() && attempt.at.Sub(previous) < time.Minute {
@@ -146,18 +147,23 @@ func TestLimitResetsShareSpacedSlotsAndBackOff429(t *testing.T) {
 				if previous.IsZero() {
 					t.Fatal("reset read took the first routine slot")
 				}
-				if !lastReset.IsZero() && attempt.at.Sub(lastReset) < 30*time.Minute {
-					t.Fatal("429 reset read retried before backoff")
-				}
-				lastReset = attempt.at
-				resets++
+				resets = append(resets, attempt.at)
 			} else {
 				routines++
 			}
 			previous = attempt.at
 		}
-		if resets != 2 || routines < 45 {
-			t.Fatalf("resets=%d routine=%d", resets, routines)
+		// A 429 retries sooner than a full round, backing off 2m, 4m and 8m,
+		// then at the ordinary cadence; never sooner, and never much later.
+		waits := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, claudeLimitResetInterval}
+		if len(resets) < 5 || routines < 45 {
+			t.Fatalf("resets=%v routine=%d", resets, routines)
+		}
+		for i := 1; i < len(resets); i++ {
+			want := waits[min(i-1, len(waits)-1)]
+			if gap := resets[i].Sub(resets[i-1]); gap < want || gap > want+2*time.Minute {
+				t.Fatalf("retry %d came %s after a 429, want %s", i, gap, want)
+			}
 		}
 		status := m.ClaudeLimitResetsCached("fixture")
 		if !status.Stale || status.Error != "reset status poll failed (HTTP 429)" {

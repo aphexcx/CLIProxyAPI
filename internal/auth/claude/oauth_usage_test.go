@@ -157,6 +157,49 @@ func TestFetchLimitResetStatusSendsClaudeCodeCLIRead(t *testing.T) {
 	}
 }
 
+// A reset status read refused with a Retry-After carries the wait, in seconds
+// or as an HTTP date, with its status; a missing, malformed or passed value
+// carries none.
+func TestFetchLimitResetStatusCarriesRetryAfter(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+		hinted bool
+	}{
+		{"120", 2 * time.Minute, true},
+		{now.Add(10 * time.Minute).UTC().Format(http.TimeFormat), 10 * time.Minute, true},
+		{"", 0, false},
+		{"soon", 0, false},
+		{"0", 0, false},
+		{"-5", 0, false},
+		{now.Add(-time.Minute).UTC().Format(http.TimeFormat), 0, false},
+	} {
+		auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp := jsonResponse(req, `{"error":"rate limited"}`)
+			resp.StatusCode = http.StatusTooManyRequests
+			if tc.header != "" {
+				resp.Header.Set("Retry-After", tc.header)
+			}
+			return resp, nil
+		})}}
+		_, err := auth.FetchLimitResetStatus(context.Background(), "fixture-only", LimitResetUserAgent("2.1.332"))
+		var status interface{ StatusCode() int }
+		var hinted interface{ RetryAfter() *time.Duration }
+		if !errors.As(err, &status) || status.StatusCode() != http.StatusTooManyRequests || !errors.As(err, &hinted) {
+			t.Fatalf("Retry-After %q: err=%v", tc.header, err)
+		}
+		wait := hinted.RetryAfter()
+		if (wait != nil) != tc.hinted {
+			t.Fatalf("Retry-After %q: wait=%v, want hinted=%v", tc.header, wait, tc.hinted)
+		}
+		// An HTTP date has one-second resolution.
+		if wait != nil && (*wait > tc.want || *wait < tc.want-2*time.Second) {
+			t.Fatalf("Retry-After %q: wait=%s, want %s", tc.header, *wait, tc.want)
+		}
+	}
+}
+
 func TestFetchLimitResetStatusRejectsBodyWithoutUsageWindows(t *testing.T) {
 	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return jsonResponse(req, `{"cedar_ember":{"eligible":false,"grants":[]}}`), nil

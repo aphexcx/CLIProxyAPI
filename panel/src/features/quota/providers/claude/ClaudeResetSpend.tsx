@@ -392,6 +392,9 @@ export function ClaudeResetConfirmBody({
         ))}
       </dl>
       {card.state === 'V' && (seat?.stale || failed) && <p>{t('claude_reset_spend.confirm_stale_counts')}</p>}
+      {card.state === 'V' && seat?.provisional && !seat.stale && !failed && (
+        <p>{t('claude_reset_spend.confirm_provisional_counts')}</p>
+      )}
       {claudeResetUsageStale(usage.freshness) && (
         <p>
           {t('claude_reset_spend.confirm_stale_usage', {

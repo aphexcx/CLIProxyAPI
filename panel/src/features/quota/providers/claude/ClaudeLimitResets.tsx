@@ -32,6 +32,8 @@ export function ClaudeLimitResetsView({
   }, []);
   const age = claudeLimitResetAge(seat, now);
   const grants = seat?.cedar_ember?.grants ?? [];
+  const provisional = Boolean(seat?.provisional) && !seat?.stale && !failed;
+  const claimedElsewhere = new Set((seat?.claimed_elsewhere ?? []).map((claim) => claim.grant_id));
   const ineligibleReason = seat?.cedar_ember?.eligible === false
     ? seat.cedar_ember.ineligible_reason
     : null;
@@ -60,7 +62,11 @@ export function ClaudeLimitResetsView({
         })}
       </strong>
       {seat?.cedar_ember?.eligible && seat.best_click_rank != null && !seat.stale && !failed && (
-        <span> · {t('claude_limit_resets.rank', { rank: seat.best_click_rank })}</span>
+        <span>
+          {' · '}
+          {t('claude_limit_resets.rank', { rank: seat.best_click_rank })}
+          {provisional && ` (${t('claude_limit_resets.provisional')})`}
+        </span>
       )}
       <div>
         {failed
@@ -68,6 +74,7 @@ export function ClaudeLimitResetsView({
           : seat?.error ||
             t(`claude_limit_resets.${reasons[seat?.rank_reason ?? ''] ?? 'awaiting'}`)}
       </div>
+      {provisional && <div>{t('claude_limit_resets.provisional_reason')}</div>}
       {ineligibleReason && (
         <div>{ineligibleReason === 'surface'
           ? t('claude_limit_resets.surface')
@@ -92,6 +99,7 @@ export function ClaudeLimitResetsView({
           {!failed && !seat?.stale && seat?.cedar_ember?.eligible && grant.usable_now
             ? t('claude_limit_resets.usable')
             : t('claude_limit_resets.not_usable')}
+          {claimedElsewhere.has(grant.id) && ` · ${t('claude_limit_resets.claimed_elsewhere')}`}
         </div>
       ))}
     </div>

@@ -89,6 +89,9 @@ export function ClaudeResetKindsView({
               : t('claude_reset_spend.counts_stale', { seconds: age })}
           </small>
         )}
+        {seat?.provisional && !seat.stale && !failed && (
+          <small>{t('claude_reset_spend.counts_provisional')}</small>
+        )}
       </>
     );
   }

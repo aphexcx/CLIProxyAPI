@@ -87,6 +87,56 @@ test('stale reset data stays visible with error and age but no recommendation', 
   expect(html).not.toContain('Best click');
 });
 
+test('a provisional row keeps its rank, marked, and shows the grant a claim elsewhere named as spent', () => {
+  const provisional: ClaudeLimitResetSeat = {
+    ...seat,
+    provisional: true,
+    provisional_reason: 'a claim sent from another seat may have used a grant this seat also lists',
+    claimed_elsewhere: [{ grant_id: 'launch', claimed_at: '2026-11-10T00:00:05Z', resets_left: 0 }],
+    cedar_ember: {
+      ...seat.cedar_ember!,
+      grants: [
+        { ...seat.cedar_ember!.grants[0], resets_left: 0, usable_now: false },
+        { ...seat.cedar_ember!.grants[0], id: 'bonus', label: 'Bonus', resets_left: 1 },
+      ],
+    },
+  };
+  const html = renderToStaticMarkup(createElement(ClaudeLimitResetsView, { seat: provisional }));
+  for (const text of [
+    'Resets: 1',
+    'Best click #1 (provisional)',
+    'A claim from another seat may have used a grant listed here',
+    'Launch: 0 left',
+    'not usable now · claimed from another seat',
+    'Bonus: 1 left',
+    'usable now',
+    '12s ago',
+  ])
+    expect(html).toContain(text);
+  expect(html).not.toContain('stale');
+  // A stale row wins: no rank, and no provisional mark on it.
+  const stale = renderToStaticMarkup(
+    createElement(ClaudeLimitResetsView, { seat: { ...provisional, stale: true, error: 'reset status poll failed (HTTP 429)' } })
+  );
+  expect(stale).not.toContain('Best click');
+  expect(stale).not.toContain('(provisional)');
+});
+
+test('a provisional row is read again after fifteen seconds, not a minute', async () => {
+  let now = 1_000;
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  const revision = spyOn(apiClient, 'getConnectionRevision').mockReturnValue(100_010);
+  const get = spyOn(apiClient, 'get').mockResolvedValue({ seats: [{ ...seat, provisional: true }], ranking_rule: 'fixture' });
+  mocks.push(clock, revision, get);
+  await readClaudeLimitResets();
+  now = 15_500;
+  await readClaudeLimitResets();
+  expect(get).toHaveBeenCalledTimes(1);
+  now = 16_500;
+  await readClaudeLimitResets();
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
 test('recorded surface response shows its reason rather than zero resets', async () => {
   const fixture = JSON.parse(await readFile('../internal/auth/claude/testdata/limit_resets_surface.json', 'utf8'));
   const hidden = { ...seat, cedar_ember: fixture.cedar_ember };
