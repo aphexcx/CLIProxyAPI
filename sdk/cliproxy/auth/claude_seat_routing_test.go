@@ -910,6 +910,66 @@ func TestClaudeSeatRoutingConfiguredIdentity(t *testing.T) {
 	}
 }
 
+func TestClaudeSeatRoutingParentScarceModelPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		childModel    string
+		secondUsed    float64
+		disableSecond bool
+		wantReason    string
+	}{
+		{"other model uses the seat held on the scarce model", seatOpus, 100, false, "parent_scarce_model"},
+		{"scarce model child stays with its parent", quotaFable, 100, false, "parent_affinity"},
+		{"room on every window keeps the child with its parent", seatOpus, 10, false, "parent_affinity"},
+		{"only ready seat keeps the child with its parent", seatOpus, 100, true, "parent_affinity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selector := NewSessionAffinitySelector(&FillFirstSelector{})
+			t.Cleanup(selector.Stop)
+			f := newSeatRoutingFixture(t, selector)
+			f.quota(t, f.ids[0], 10)
+			f.quota(t, f.ids[1], tc.secondUsed)
+			now := time.Now()
+			f.m.claudeSeats.now = func() time.Time { return now }
+			if tc.disableSecond {
+				auth, _ := f.m.GetByID(f.ids[1])
+				auth.Disabled, auth.Status = true, StatusDisabled
+				if _, errUpdate := f.m.Update(context.Background(), auth); errUpdate != nil {
+					t.Fatal(errUpdate)
+				}
+			}
+
+			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Claude-Code-Session-Id": {"parent"}}}
+			parent, errParent := f.m.SelectAuth(context.Background(), "claude", quotaFable, opts)
+			if errParent != nil {
+				t.Fatal(errParent)
+			}
+			if parent.ID != f.ids[0] {
+				t.Fatalf("parent seat = %s, want %s", parent.ID, f.ids[0])
+			}
+			opts.Headers.Set("X-Claude-Code-Agent-Id", "child")
+			child, errChild := f.m.SelectAuth(context.Background(), "claude", tc.childModel, opts)
+			if errChild != nil {
+				t.Fatal(errChild)
+			}
+			wantSeat := parent.ID
+			if tc.wantReason == "parent_scarce_model" {
+				wantSeat = f.ids[1]
+			}
+			if child.ID != wantSeat {
+				t.Errorf("child seat = %s, want %s", child.ID, wantSeat)
+			}
+			requests := f.events("claude routing: request")
+			if len(requests) != 2 {
+				t.Fatalf("got %d routing requests, want 2", len(requests))
+			}
+			if got := requests[1].Data["reason"]; got != tc.wantReason {
+				t.Errorf("child routing reason = %v, want %s", got, tc.wantReason)
+			}
+		})
+	}
+}
+
 func TestClaudeSeatRoutingAvailabilityOverridesLegacyRebindMode(t *testing.T) {
 	for _, mode := range []string{SessionAffinityRebindOnNever, SessionAffinityRebindOnQuota} {
 		t.Run(mode, func(t *testing.T) {

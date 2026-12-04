@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -214,19 +215,29 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 			reason = "cache_expired"
 		}
 	}
+	var candidates []*Auth
+	if selected == nil {
+		candidates = s.preferScarceModelUnavailable(ctx, auths, model, opts, now)
+	}
 	if !hadBinding && parentID != "" {
 		if parent, ok := routing.bindings[claudeClientKey(parentID, opts)]; ok && now.Before(parent.expiresAt) {
 			for _, auth := range auths {
-				if auth.ID == parent.authID {
+				if auth.ID != parent.authID {
+					continue
+				}
+				// A child follows its parent only among the seats preferred for a new client of its model.
+				// The preference never empties the pool, so a lone ready parent seat keeps the child.
+				if slices.Contains(candidates, auth) {
 					selected = auth
 					reason = "parent_affinity"
-					break
+				} else {
+					reason = "parent_scarce_model"
 				}
+				break
 			}
 		}
 	}
 	if selected == nil {
-		candidates := s.preferScarceModelUnavailable(ctx, auths, model, opts, now)
 		var errPick error
 		// The manager already validated each credential against its resolved upstream
 		// model. Preserve that decision when the fallback narrows by priority/weight.
