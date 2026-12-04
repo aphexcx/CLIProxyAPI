@@ -137,6 +137,80 @@ func (f *seatRoutingFixture) events(message string) []log.Entry {
 	return events
 }
 
+func TestClaudeWeekRolloverReportsLastObservationAndCountsSuccessfulRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSeatRoutingFixture(t, &FillFirstSelector{})
+		id := f.ids[0]
+		f.m.Remove(context.Background(), f.ids[1])
+		auth, _ := f.m.GetByID(id)
+		cfg := f.m.runtimeConfig.Load().(*config.Config)
+		now := time.Now()
+		reset := now.Add(time.Hour)
+		poll := func(week, fable float64, at, reset time.Time) {
+			f.m.applyTestClaudeQuotaUsage(context.Background(), cfg, auth, map[string]QuotaWindow{
+				"seven_day": {Utilization: week, ResetsAt: reset},
+				"Fable":     {Utilization: fable, ResetsAt: reset},
+			}, at)
+		}
+		poll(84, 63, now, reset)
+		f.request(t, "measurement", quotaFable, "", "execute")
+		f.request(t, "measurement", seatOpus, "", "execute")
+		f.request(t, "measurement", seatOpus, "", "count")
+		snapshot, _ := f.m.ClaudeQuotaCached(id)
+		if snapshot.WeekRequests != (ClaudeWeekRequests{Fable: 1, NonFable: 1}) {
+			t.Fatalf("counts before reset = %+v", snapshot.WeekRequests)
+		}
+		poll(0, 0, reset, reset.Add(7*24*time.Hour))
+		poll(1, 2, reset.Add(time.Minute), reset.Add(7*24*time.Hour))
+		events := f.events("claude quota: observed window rollover")
+		if len(events) != 1 {
+			t.Fatalf("rollovers = %d, want 1", len(events))
+		}
+		line, err := (&logging.LogFormatter{}).Format(&events[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"week_utilization=84", "fable_left_percent=37", "fable_requests=1", "non_fable_requests=1", reset.UTC().Format(time.RFC3339)} {
+			if !strings.Contains(string(line), want) {
+				t.Errorf("missing %q in %s", want, line)
+			}
+		}
+		snapshot, _ = f.m.ClaudeQuotaCached(id)
+		if snapshot.WeekRequests != (ClaudeWeekRequests{}) {
+			t.Errorf("counts after reset = %+v", snapshot.WeekRequests)
+		}
+	})
+}
+
+func TestClaudeRolloverUsesPeerObservationBeforeResetAcrossPartialReceipts(t *testing.T) {
+	for _, first := range []string{"Fable", "seven_day"} {
+		t.Run(first, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			now := time.Now()
+			reset := now.Add(24 * time.Hour)
+			before := map[string]QuotaWindow{
+				"seven_day": {Utilization: 84, ObservedAt: now, ResetsAt: reset},
+				"Fable":     {Utilization: 63, ObservedAt: now, ResetsAt: reset},
+			}
+			var measurement claudeWeekMeasurement
+			measurement.observe("test-seat", before)
+			next := QuotaWindow{ObservedAt: reset.Add(time.Second), ResetsAt: reset.Add(7 * 24 * time.Hour)}
+			measurement.observe("test-seat", map[string]QuotaWindow{first: next})
+			next.ObservedAt = next.ObservedAt.Add(time.Minute)
+			measurement.observe("test-seat", map[string]QuotaWindow{"seven_day": next, "Fable": next})
+			events := f.events("claude quota: observed window rollover")
+			if len(events) != 2 {
+				t.Fatalf("rollovers = %d", len(events))
+			}
+			for _, event := range events {
+				if event.Data["week_utilization"] != float64(84) || event.Data["fable_left_percent"] != float64(37) {
+					t.Errorf("rollover mixed periods: %+v", event.Data)
+				}
+			}
+		})
+	}
+}
+
 func TestClaudeSeatRoutingPerModel(t *testing.T) {
 	for _, path := range []string{"execute", "stream", "count"} {
 		t.Run(path, func(t *testing.T) {
@@ -148,6 +222,170 @@ func TestClaudeSeatRoutingPerModel(t *testing.T) {
 			}
 			if got := f.request(t, "fable-client", quotaFable, "", path); got != f.ids[0] {
 				t.Errorf("Fable seat = %s, want %s", got, f.ids[0])
+			}
+		})
+	}
+}
+
+func (f *seatRoutingFixture) reserveFigures(weekUsed, fableUsed float64, observed, weekReset, fableReset time.Time) {
+	auth, _ := f.m.GetByID(f.ids[0])
+	f.m.applyTestClaudeQuotaUsage(context.Background(), f.m.runtimeConfig.Load().(*config.Config), auth,
+		map[string]QuotaWindow{
+			"seven_day": {Utilization: weekUsed, ResetsAt: weekReset},
+			"Fable":     {Utilization: fableUsed, ResetsAt: fableReset},
+			"five_hour": {Utilization: 10, ResetsAt: observed.Add(3 * time.Hour)},
+		}, observed)
+}
+
+func TestClaudeFableReserveIncludesDecimalThresholdBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		weekUsed, fableUsed, weekThreshold float64
+		reserved                           bool
+	}{
+		{"ExactMargin", 80.1, 60.1, 20, true},
+		{"ExactWeeklyThreshold", 80.1, 50, 19.9, true},
+		{"BelowMargin", 80.1, 60.10000001, 20, false},
+		{"AboveWeeklyThreshold", 80.09999999, 50, 19.9, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			cfg := f.m.runtimeConfig.Load().(*config.Config).CloneForRuntime()
+			cfg.Claude.Quota.FableReserveWeekLeftPercent = new(tc.weekThreshold)
+			f.m.SetConfig(cfg)
+			now := time.Now()
+			f.reserveFigures(tc.weekUsed, tc.fableUsed, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+			view, ok := f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || view.Reserved != tc.reserved {
+				t.Errorf("reserve = %v (%s), want %v", view.Reserved, view.Reason, tc.reserved)
+			}
+		})
+	}
+}
+
+func TestClaudeFableReserveOutranksWarmBindingAndQuotaRankForNonFable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSeatRoutingFixture(t, &FillFirstSelector{})
+		if got := f.request(t, "warm", seatOpus, "", "execute"); got != f.ids[0] {
+			t.Fatalf("first seat = %s", got)
+		}
+		now := time.Now()
+		f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+		ranked, _ := f.m.GetByID(f.ids[0])
+		if ranked.QuotaRank(now) != 1 {
+			t.Fatal("fixture must have rank 1")
+		}
+		if got := f.request(t, "warm", seatOpus, "", "execute"); got != f.ids[1] {
+			t.Errorf("warm Opus seat = %s, want %s", got, f.ids[1])
+		}
+		if got := f.request(t, "new", seatOpus, "", "stream"); got != f.ids[1] {
+			t.Errorf("new Opus seat = %s, want %s", got, f.ids[1])
+		}
+		if got := f.request(t, "fable", quotaFable, "", "execute"); got != f.ids[0] {
+			t.Errorf("Fable seat = %s, want %s", got, f.ids[0])
+		}
+		if len(f.events("claude routing: client moved")) != 1 {
+			t.Error("expected one move of the warm conversation")
+		}
+	})
+}
+
+func TestClaudeFableReserveFallsBackToOnlyReadySeatAndLogsReason(t *testing.T) {
+	f := newSeatRoutingFixture(t, &FillFirstSelector{})
+	f.m.Remove(context.Background(), f.ids[1])
+	now := time.Now()
+	f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+	for range 2 {
+		if got := f.request(t, "fallback", seatOpus, "", "execute"); got != f.ids[0] {
+			t.Fatalf("only ready seat = %s", got)
+		}
+	}
+	for _, event := range f.events("claude routing: request") {
+		if event.Data["reason"] != "fable_reserve_fallback" {
+			t.Errorf("fallback reason = %v", event.Data["reason"])
+		}
+	}
+}
+
+func TestClaudeFableReserveUsesRegisteredModelCasingForRoutingAndAccounting(t *testing.T) {
+	f := newSeatRoutingFixture(t, &FillFirstSelector{})
+	now := time.Now()
+	f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+	got := f.request(t, "case-variant", strings.ToUpper(quotaFable), "", "execute")
+	if got != f.ids[0] {
+		t.Errorf("Fable variant routed to %s, want ranked Fable seat %s", got, f.ids[0])
+	}
+	snapshot, _ := f.m.ClaudeQuotaCached(got)
+	if snapshot.WeekRequests != (ClaudeWeekRequests{Fable: 1}) {
+		t.Errorf("Fable variant counts = %+v", snapshot.WeekRequests)
+	}
+}
+
+func TestClaudeFableReserveRequiresFreshAvailableFableAndBothResetsBeyondAnHour(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		fable                      float64
+		age, weekReset, fableReset time.Duration
+	}{
+		{"FableAtCap", 100, 0, 24 * time.Hour, 24 * time.Hour},
+		{"Stale", 63, 3 * time.Minute, 24 * time.Hour, 24 * time.Hour},
+		{"WeekResetsInOneHour", 63, 0, time.Hour, 24 * time.Hour},
+		{"FableResetsInOneHour", 63, 0, 24 * time.Hour, time.Hour},
+		{"ExpiredWeek", 63, 0, -time.Minute, 24 * time.Hour},
+		{"InsufficientMargin", 81, 0, 24 * time.Hour, 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newSeatRoutingFixture(t, &FillFirstSelector{})
+				now := time.Now()
+				f.reserveFigures(84, tc.fable, now.Add(-tc.age), now.Add(tc.weekReset), now.Add(tc.fableReset))
+				if got := f.request(t, "open", seatOpus, "", "execute"); got != f.ids[0] {
+					t.Errorf("eligible Opus seat = %s, want %s", got, f.ids[0])
+				}
+			})
+		})
+	}
+}
+
+func TestFableReserveLeavesCodexSelectionUnchanged(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	selector := &FillFirstSelector{}
+	if m.claudeSelector(selector, []string{"codex"}, nil) != selector {
+		t.Fatal("Codex pool acquired Claude seat selection")
+	}
+}
+
+func TestClaudeFableReserveReleasesOnDisabledPolicyOrUnavailableFableModel(t *testing.T) {
+	for _, which := range []string{"GuardOff", "ZeroWeekThreshold", "ZeroMarginThreshold", "BlockedFable", "NoRegisteredFable"} {
+		t.Run(which, func(t *testing.T) {
+			f := newSeatRoutingFixture(t, &FillFirstSelector{})
+			now := time.Now()
+			f.reserveFigures(84, 63, now, now.Add(24*time.Hour), now.Add(24*time.Hour))
+			view, ok := f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || !view.Reserved {
+				t.Fatal("expected initial reserve")
+			}
+			cfg := f.m.runtimeConfig.Load().(*config.Config).CloneForRuntime()
+			switch which {
+			case "GuardOff":
+				cfg.Claude.Quota.Enabled = false
+			case "ZeroWeekThreshold":
+				cfg.Claude.Quota.FableReserveWeekLeftPercent = new(float64)
+			case "ZeroMarginThreshold":
+				cfg.Claude.Quota.FableReserveMarginPercent = new(float64)
+			case "BlockedFable":
+				a, _ := f.m.GetByID(f.ids[0])
+				a.ModelStates = map[string]*ModelState{quotaFable: {Status: StatusDisabled}}
+				if _, err := f.m.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			case "NoRegisteredFable":
+				registry.GetGlobalRegistry().RegisterClient(f.ids[0], "claude", []*registry.ModelInfo{{ID: seatOpus}})
+			}
+			f.m.SetConfig(cfg)
+			view, ok = f.m.ClaudeFableReserveStatus(f.ids[0])
+			if !ok || view.Reserved || view.Since != nil {
+				t.Errorf("reserve after change = %+v", view)
 			}
 		})
 	}

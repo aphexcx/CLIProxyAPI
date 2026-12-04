@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,35 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
+
+func TestFableReserveThresholdDefaultsZeroAndInvalidPercentages(t *testing.T) {
+	for _, key := range []string{"fable-reserve-week-left-percent", "fable-reserve-margin-percent"} {
+		t.Run(key, func(t *testing.T) {
+			for _, value := range []string{"", "0", "100", "-1", "101", ".nan", ".inf"} {
+				var quota ClaudeQuotaConfig
+				if value != "" {
+					if err := yaml.Unmarshal([]byte(key+": "+value), &quota); err != nil {
+						t.Fatal(err)
+					}
+				}
+				valid := value == "" || value == "0" || value == "100"
+				if err := quota.Validate(); (err == nil) != valid {
+					t.Errorf("%s valid = %t, error = %v", value, valid, err)
+				}
+				if valid {
+					encoded, err := yaml.Marshal(quota.WithDefaults())
+					want := value
+					if want == "" {
+						want = "20"
+					}
+					if err != nil || !strings.Contains(string(encoded), fmt.Sprintf("%s: %s\n", key, want)) {
+						t.Errorf("missing configured %s=%s", key, want)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestClaudeQuotaDefaultsAndV8RoundTrip(t *testing.T) {
 	defaults, errParse := ParseConfigBytes([]byte("server: {port: 8317}"))

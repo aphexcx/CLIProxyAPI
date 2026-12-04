@@ -1856,6 +1856,15 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		}
 		modelState = existingModelState(auth, modelKey)
 		auth.recordRecentRequest(now, result.Success)
+		if result.Success && observeClaudeQuota {
+			week := m.claudeWeekLocked(auth)
+			week.advanceCounts(now)
+			if claudeFableModel(cfg.Claude.Quota.WithDefaults(), modelKey) {
+				week.counts.Fable++
+			} else {
+				week.counts.NonFable++
+			}
+		}
 		if result.Success {
 			auth.Success++
 		} else {
@@ -2609,6 +2618,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			windows := claudeQuotaHeaderWindows(responseHeaders, headersObservedAt)
 			if len(windows) > 0 {
 				fresh := mergeClaudeQuotaWindows(auth, windows)
+				m.claudeWeekLocked(auth).observe(auth.EnsureIndex(), fresh)
 				m.reconcileClaudeQuotaHoldsLocked(auth, cfg, fresh, beforeResult, now)
 				quotaSnapshots = m.recomputeClaudeQuotaRanksLocked(cfg, now)
 				quotaObserved = true
@@ -2621,8 +2631,12 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		if reportedQuotaFailure {
 			m.requestQuotaPollAfterFailureLocked(auth, now)
 		}
-		if quotaWasEligible != claudeQuotaEligible(auth) {
+		eligibilityChanged := quotaWasEligible != claudeQuotaEligible(auth)
+		if eligibilityChanged {
 			m.notifyAuthChangeLocked(auth.ID)
+		}
+		if cfg != nil && strings.EqualFold(auth.Provider, "claude") && (observeClaudeQuota || eligibilityChanged) {
+			m.observeFableReserveLocked(auth, cfg, now)
 		}
 		_ = m.persistLocked(ctx, auth)
 		authSnapshot = auth.Clone()

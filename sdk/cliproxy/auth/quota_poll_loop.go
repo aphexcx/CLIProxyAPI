@@ -473,6 +473,7 @@ func (m *Manager) applyClaudeQuotaUsageSnapshot(ctx context.Context, cfg *intern
 	// body is authoritative about omitted windows.
 	fullSnapshot := usage != nil && recordQuotaUsageSnapshot(auth, windows, now, started...)
 	fresh := mergeClaudeQuotaWindows(auth, windows, usage != nil)
+	m.claudeWeekLocked(auth).observe(auth.EnsureIndex(), fresh)
 	if fullSnapshot {
 		// A missing mapped window in a successful full read releases its guard.
 		// These zero observations are only for reconciliation, not the listing.
@@ -488,6 +489,7 @@ func (m *Manager) applyClaudeQuotaUsageSnapshot(ctx context.Context, cfg *intern
 	changed := m.reconcileClaudeQuotaHoldsLocked(auth, cfg, fresh, nil, now)
 	setQuotaUsagePolicy(auth, cfg)
 	changed = clearContradictedQuotaCooldowns(auth, now) || changed
+	m.observeFableReserveLocked(auth, cfg, now)
 	auth.Generation++
 	auth.UpdatedAt = now
 	snapshots := m.recomputeClaudeQuotaRanksLocked(cfg, now)
@@ -883,8 +885,12 @@ func (m *Manager) updateClaudeQuotaConfig(previous, cfg *internalconfig.Config) 
 			if seat := m.quotaPollSeats[auth.ID]; seat != nil {
 				seat.polledAt, seat.queued = time.Time{}, false
 				seat.usage = nil
+				seat.measurement = claudeWeekMeasurement{}
 			}
 			delete(m.limitResetSeats, auth.ID)
+		}
+		if strings.EqualFold(auth.Provider, "claude") {
+			m.observeFableReserveLocked(auth, cfg, now)
 		}
 	}
 	snapshots = append(snapshots, m.recomputeClaudeQuotaRanksLocked(cfg, now)...)

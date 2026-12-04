@@ -546,6 +546,11 @@ upstream:
       cap-percent: 100
       # Override a named window's cap; five_hour and seven_day cannot be below 100.
       window-caps: {}
+      # Prefer other seats for non-Fable traffic at or below this weekly percent remaining.
+      fable-reserve-week-left-percent: 20
+      # Require this many more percentage points remaining in Fable than in the overall week.
+      # Zero in either setting disables the preference. The last available seat still serves.
+      fable-reserve-margin-percent: 20
       # Map usage display names to models; account-wide windows cannot be pre-held.
       model-windows:
         Fable: [claude-fable-5-1, claude-fable-5-2]

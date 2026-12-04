@@ -30,38 +30,41 @@ func (m *Manager) wakeClaudeQuotaPollLocked() {
 }
 
 type claudeQuotaPollSeat struct {
-	lastAttempt time.Time
-	nextPoll    time.Time
-	polledAt    time.Time
-	running     bool
-	queued      bool
-	epoch       uint64
-	polls       uint64
-	rateLimits  uint64
-	lastStatus  int
-	interval    time.Duration
-	jitter      time.Duration
-	usage       json.RawMessage
-	lastFailed  bool
+	fableReserve claudeFableReservePeriod
+	measurement  claudeWeekMeasurement
+	lastAttempt  time.Time
+	nextPoll     time.Time
+	polledAt     time.Time
+	running      bool
+	queued       bool
+	epoch        uint64
+	polls        uint64
+	rateLimits   uint64
+	lastStatus   int
+	interval     time.Duration
+	jitter       time.Duration
+	usage        json.RawMessage
+	lastFailed   bool
 }
 
 // ClaudeQuotaSnapshot contains only runtime usage, never credential material.
 // Windows may include newer response headers; PolledAt is the last successful
 // usage poll completion, not the time at which a management request read it.
 type ClaudeQuotaSnapshot struct {
-	Usage      json.RawMessage        `json:"-"`
-	Status     string                 `json:"status"`
-	Stale      bool                   `json:"stale"`
-	Windows    map[string]QuotaWindow `json:"windows"`
-	PolledAt   *time.Time             `json:"polled_at"`
-	AgeSeconds *int64                 `json:"age_seconds"`
-	NextPollAt *time.Time             `json:"next_poll_at"`
-	Refreshing bool                   `json:"refreshing"`
-	Holds      []CooldownView         `json:"holds"`
-	Polls      uint64                 `json:"polls"`
-	RateLimits uint64                 `json:"rate_limits"`
-	LastStatus int                    `json:"last_status"`
-	LastPollAt *time.Time             `json:"last_poll_at"`
+	WeekRequests ClaudeWeekRequests     `json:"-"`
+	Usage        json.RawMessage        `json:"-"`
+	Status       string                 `json:"status"`
+	Stale        bool                   `json:"stale"`
+	Windows      map[string]QuotaWindow `json:"windows"`
+	PolledAt     *time.Time             `json:"polled_at"`
+	AgeSeconds   *int64                 `json:"age_seconds"`
+	NextPollAt   *time.Time             `json:"next_poll_at"`
+	Refreshing   bool                   `json:"refreshing"`
+	Holds        []CooldownView         `json:"holds"`
+	Polls        uint64                 `json:"polls"`
+	RateLimits   uint64                 `json:"rate_limits"`
+	LastStatus   int                    `json:"last_status"`
+	LastPollAt   *time.Time             `json:"last_poll_at"`
 }
 
 func (m *Manager) claudeQuotaPollSeatLocked(id string) *claudeQuotaPollSeat {
@@ -104,6 +107,11 @@ func (m *Manager) cachedQuota(id, provider string) (ClaudeQuotaSnapshot, bool) {
 		snapshot.Windows = map[string]QuotaWindow{}
 	}
 	if seat := m.quotaPollSeats[id]; seat != nil {
+		if provider == "claude" && seat.measurement.epoch == auth.RegistrationEpoch {
+			measurement := seat.measurement
+			measurement.advanceCounts(now)
+			snapshot.WeekRequests = measurement.counts
+		}
 		snapshot.Polls, snapshot.RateLimits, snapshot.LastStatus = seat.polls, seat.rateLimits, seat.lastStatus
 		if !seat.lastAttempt.IsZero() {
 			at := seat.lastAttempt

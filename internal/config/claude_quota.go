@@ -14,12 +14,14 @@ const ClaudeQuotaMinimumPollInterval = time.Minute
 // Caps, model windows and reset priority apply only to Claude. Codex usage and
 // account-wide Claude windows remain observational.
 type ClaudeQuotaConfig struct {
-	Enabled         bool                `yaml:"enabled" json:"enabled"`
-	PollInterval    string              `yaml:"poll-interval" json:"poll-interval"` // Default and minimum 1m.
-	CapPercent      *float64            `yaml:"cap-percent" json:"cap-percent"`
-	WindowCaps      map[string]float64  `yaml:"window-caps" json:"window-caps"`
-	ModelWindows    map[string][]string `yaml:"model-windows" json:"model-windows"`
-	PriorityAtReset bool                `yaml:"priority-at-reset" json:"priority-at-reset"`
+	Enabled                     bool                `yaml:"enabled" json:"enabled"`
+	PollInterval                string              `yaml:"poll-interval" json:"poll-interval"` // Default and minimum 1m.
+	CapPercent                  *float64            `yaml:"cap-percent" json:"cap-percent"`
+	WindowCaps                  map[string]float64  `yaml:"window-caps" json:"window-caps"`
+	ModelWindows                map[string][]string `yaml:"model-windows" json:"model-windows"`
+	PriorityAtReset             bool                `yaml:"priority-at-reset" json:"priority-at-reset"`
+	FableReserveWeekLeftPercent *float64            `yaml:"fable-reserve-week-left-percent" json:"fable-reserve-week-left-percent"`
+	FableReserveMarginPercent   *float64            `yaml:"fable-reserve-margin-percent" json:"fable-reserve-margin-percent"`
 }
 
 // WithDefaults preserves explicit empty model mappings and explicit cap values.
@@ -36,6 +38,12 @@ func (q ClaudeQuotaConfig) WithDefaults() ClaudeQuotaConfig {
 	}
 	if q.ModelWindows == nil {
 		q.ModelWindows = map[string][]string{"Fable": {"claude-fable-5-1", "claude-fable-5-2"}}
+	}
+	if q.FableReserveWeekLeftPercent == nil {
+		q.FableReserveWeekLeftPercent = new(float64(20))
+	}
+	if q.FableReserveMarginPercent == nil {
+		q.FableReserveMarginPercent = new(float64(20))
 	}
 	return q
 }
@@ -66,6 +74,13 @@ func (q ClaudeQuotaConfig) Validate() error {
 	}
 	if !validCap(*q.CapPercent) {
 		return fmt.Errorf("upstream.claude.quota.cap-percent must be greater than 0 and at most 100")
+	}
+	validThreshold := func(value float64) bool { return value >= 0 && value <= 100 }
+	if !validThreshold(*q.FableReserveWeekLeftPercent) {
+		return fmt.Errorf("upstream.claude.quota.fable-reserve-week-left-percent must be between 0 and 100")
+	}
+	if !validThreshold(*q.FableReserveMarginPercent) {
+		return fmt.Errorf("upstream.claude.quota.fable-reserve-margin-percent must be between 0 and 100")
 	}
 	for window, capPercent := range q.WindowCaps {
 		if strings.TrimSpace(window) == "" || window != strings.TrimSpace(window) || !validCap(capPercent) {
