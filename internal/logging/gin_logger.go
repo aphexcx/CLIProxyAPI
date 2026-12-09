@@ -25,6 +25,16 @@ var aiAPIPrefixes = []string{
 	"/muse-code",
 }
 
+// oauthBrowserCallbackPaths receive a provider's browser redirect, whose query
+// carries the OAuth state and the authorization code.
+var oauthBrowserCallbackPaths = map[string]struct{}{
+	"/anthropic/callback":   {},
+	"/codex/callback":       {},
+	"/antigravity/callback": {},
+	"/callback":             {},
+	"/devin/callback":       {},
+}
+
 const (
 	skipGinLogKey  = "__gin_skip_request_logging__"
 	creditsUsedKey = "__antigravity_credits_used__"
@@ -46,7 +56,7 @@ func GinLogrusLogger() gin.HandlerFunc {
 		raw := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
 		// OAuth state is a callback capability; authorization codes and issued
 		// client IDs must not be included in management access logs either.
-		if strings.HasPrefix(path, "/v8/management/oauth/") {
+		if _, isCallback := oauthBrowserCallbackPaths[path]; isCallback || strings.HasPrefix(path, "/v8/management/oauth/") {
 			raw = ""
 		}
 

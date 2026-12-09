@@ -37,8 +37,6 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const oauthCallbackSuccessHTML = `<html><head><meta charset="utf-8"><title>Authentication successful</title><script>setTimeout(function(){window.close();},5000);</script></head><body><h1>Authentication successful!</h1><p>You can close this window.</p><p>This window will close automatically in 5 seconds.</p></body></html>`
-
 const codexAlphaSearchSourceFormat = "codex-alpha-search"
 
 // setupRoutes configures the API routes for the server.
@@ -169,59 +167,15 @@ func (s *Server) setupRoutes() {
 	})
 
 	// OAuth callback endpoints (reuse main server port)
-	// These endpoints receive provider redirects and persist
-	// the short-lived code/state for the waiting goroutine.
-	s.engine.GET("/anthropic/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				_, _ = managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "anthropic", state, code, errStr)
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
+	// These endpoints receive provider redirects and hand the short-lived
+	// code/state to the waiting goroutine; see oauthBrowserCallback.
+	s.engine.GET("/anthropic/callback", s.oauthBrowserCallback("anthropic", "Claude"))
+	s.engine.GET("/codex/callback", s.oauthBrowserCallback("codex", "Codex"))
+	s.engine.GET("/antigravity/callback", s.oauthBrowserCallback("antigravity", "Antigravity"))
 
-	s.engine.GET("/codex/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				if _, errWrite := managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "codex", state, code, errStr); errors.Is(errWrite, managementHandlers.ErrSIWCCallbackRequiresV8) {
-					c.JSON(http.StatusConflict, gin.H{"error": "SIWC callbacks require /v8/management/oauth/callback"})
-					return
-				}
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
-
-	s.engine.GET("/antigravity/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				_, _ = managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "antigravity", state, code, errStr)
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
-
+	// The Devin pair keeps its own answers: JSON errors, and 200 for a handed-over
+	// provider error. It does not wait for the exchange, so its page says only
+	// that the sign-in reached the hub.
 	devinCallbackHandler := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		code := strings.TrimSpace(c.Query("code"))
@@ -243,8 +197,11 @@ func (s *Server) setupRoutes() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OAuth callback"})
 			return
 		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
+		if errStr != "" {
+			writeOAuthCallbackFailure(c, http.StatusOK, oauthCallbackProviderErrorReason("Devin", errStr))
+			return
+		}
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(oauthCallbackReceivedHTML))
 	}
 
 	s.engine.GET("/callback", devinCallbackHandler)

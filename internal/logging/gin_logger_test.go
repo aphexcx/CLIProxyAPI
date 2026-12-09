@@ -222,7 +222,7 @@ func TestGinLogrusLoggerRedactsV8OAuthQueries(t *testing.T) {
 	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
 	engine := gin.New()
 	engine.Use(GinLogrusLogger())
-	for _, path := range []string{"/v8/management/oauth/callback", "/v8/management/oauth/status", "/v8/management/oauth/session"} {
+	for _, path := range []string{"/v8/management/oauth/callback", "/v8/management/oauth/status", "/v8/management/oauth/session", "/anthropic/callback", "/codex/callback", "/antigravity/callback", "/callback", "/devin/callback"} {
 		engine.GET(path, func(c *gin.Context) { c.Status(http.StatusBadRequest) })
 		hook.Reset()
 		recorder := httptest.NewRecorder()
