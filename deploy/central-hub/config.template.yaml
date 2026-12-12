@@ -1,0 +1,71 @@
+# The central hub's config, rendered by entrypoint.sh at the FIRST boot only
+# into <data dir>/config.yaml (mode 0600) on the machine's volume. After that
+# the file on the volume is the source: box keys and seats are changed through
+# the management API on 127.0.0.1, and the hub saves them itself. Boot never
+# rewrites this file again, except one top-level block it owns, `api-keys`,
+# which holds only the outside group and exists only while both outside
+# secrets are set (see README.md).
+#
+# Three placeholders below are filled at the first boot (comments never name
+# them with their markers, or the render would copy values into comments):
+#   MANAGEMENT_SECRET  the management secret (a Fly secret); the hub hashes it
+#                      in place at its first start
+#   GUARD_KEY          a random 64-hex client key no one holds, generated at
+#                      the first boot: with an empty client-key list the hub
+#                      would serve every caller, so the list is never empty
+#   AUTH_DIR           the seats' directory on the volume
+config-version: 8
+server:
+  # The model port is the only port served. Fly's proxy reaches it on the
+  # machine's private address, so no caller from outside is ever loopback.
+  host: ""
+  port: 8317
+  # Forwarded client-IP headers are never trusted: Fly's proxy sets them, and
+  # trusting them would let a caller claim to be 127.0.0.1.
+  trusted-proxies: []
+management:
+  # Management answers loopback callers only, and only with the secret.
+  # The admin road is `fly ssh console -C` against 127.0.0.1 inside the machine.
+  allow-remote: false
+  secret-key: @MANAGEMENT_SECRET@
+  # No panel download from GitHub and no panel route.
+  disable-control-panel: true
+access:
+  api-keys:
+    # The guard key: keeps the key check on while no box holds a key. Never
+    # delete it, and never PUT the key list (a PUT replaces the whole list).
+    - @GUARD_KEY@
+routing:
+  strategy: "round-robin"
+  # A box's session stays on one seat while its prompt cache is warm.
+  session-affinity: true
+  session-affinity-ttl: "1h"
+  # Unprefixed requests never reach a prefixed group (the outside group).
+  force-model-prefix: true
+  retry:
+    request-retry: 3
+    max-retry-interval: 30
+oauth:
+  auth-dir: @AUTH_DIR@
+requests:
+  # No upstream response header is forwarded to a box.
+  passthrough-headers: false
+  # A peer that accepts the connection but never finishes the TLS handshake
+  # fails the credential after this many seconds instead of hanging.
+  tls-handshake-timeout-seconds: 10
+observability:
+  logs:
+    debug: false
+    # Application logs go to stdout (fly logs).
+    logging-to-file: false
+    # Error logs are forced on an API error even with request-log off, and
+    # they keep the prompt and the upstream URL: keep few of them.
+    error-logs-max-files: 3
+    request-log: false
+  usage:
+    usage-statistics-enabled: true
+upstream:
+  claude:
+    quota:
+      enabled: true
+      poll-interval: "5m"
