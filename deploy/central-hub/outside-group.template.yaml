@@ -1,0 +1,8 @@
+api-keys:
+  claude:
+    - name: "outside"
+      base-url: @OUTSIDE_BASE_URL@
+      prefix: @OUTSIDE_PREFIX@
+      priority: @OUTSIDE_PRIORITY@
+      keys:
+        - api-key: @OUTSIDE_API_KEY@
