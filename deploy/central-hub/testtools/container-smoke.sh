@@ -44,6 +44,10 @@ check "model request with no key" 401 "$(code -X POST -H 'Content-Type: applicat
 check "model request with a wrong key" 401 "$(code -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer wrong' -d "$body" "http://127.0.0.1:$port/v1/messages")"
 check "management from outside the container, right secret" 403 "$(code -H "Authorization: Bearer $secret" "http://127.0.0.1:$port/v0/management/api-keys")"
 check "management from outside the container, v8 route" 403 "$(code -H "Authorization: Bearer $secret" "http://127.0.0.1:$port/v8/management/config")"
+check "control panel route" 404 "$(code "http://127.0.0.1:$port/management.html")"
+# The hub registers the OAuth callback outside the management middleware: it
+# answers any caller while management is on. Recorded, not a pass or fail.
+say "INFO oauth-callback from outside with no key: GET $(code "http://127.0.0.1:$port/v0/management/oauth-callback?provider=anthropic&state=none&code=none"), POST $(code -X POST -H 'Content-Type: application/json' -d '{"provider":"anthropic","state":"none","code":"none"}' "http://127.0.0.1:$port/v0/management/oauth-callback")"
 check "management inside on 127.0.0.1, secret from the environment" 200 "$(inside 'curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $CENTRAL_HUB_MANAGEMENT_SECRET" http://127.0.0.1:8317/v0/management/api-keys')"
 check "management inside on 127.0.0.1, no secret" 401 "$(inside 'curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8317/v0/management/api-keys')"
 say "client keys before: $(inside 'curl -s -H "Authorization: Bearer $CENTRAL_HUB_MANAGEMENT_SECRET" http://127.0.0.1:8317/v0/management/api-keys' | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["api-keys"]))')"

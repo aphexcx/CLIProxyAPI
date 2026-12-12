@@ -95,7 +95,7 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v0/management/ant
 `key-add` appends with PATCH `{old, new}` (never PUT) and reads back that the
 count went up by one. `key-delete` and `key-append` read the key from stdin,
 never from the command line; `key-delete` refuses to leave the list empty.
-`get`, `post`, `put` and `delete` reach any management path (a PUT replaces a
+`get`, `post`, `put`, `patch` and `delete` reach any management path (a PUT replaces a
 whole list). `fly proxy` is not an admin road: through it a caller is not
 loopback, and management refuses it.
 

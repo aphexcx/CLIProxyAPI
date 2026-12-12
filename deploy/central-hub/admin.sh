@@ -14,6 +14,7 @@
 #   get <path>       GET a management path, e.g. /v0/management/anthropic-auth-url
 #   post <path>      POST stdin as JSON to a management path
 #   put <path>       PUT stdin as JSON to a management path (a PUT replaces a whole list)
+#   patch <path>     PATCH stdin as JSON to a management path
 #   delete <path>    DELETE a management path, its query included
 set -eu
 : "${CENTRAL_HUB_MANAGEMENT_SECRET:?the management secret is not in this environment}"
@@ -73,11 +74,14 @@ case "${1:-}" in
   put)
     call -X PUT -H 'Content-Type: application/json' --data-binary @- "$base${2:?path}"
     ;;
+  patch)
+    call -X PATCH -H 'Content-Type: application/json' --data-binary @- "$base${2:?path}"
+    ;;
   delete)
     call -X DELETE "$base${2:?path}"
     ;;
   *)
-    sed -n '2,18p' "$0" >&2
+    sed -n '2,19p' "$0" >&2
     exit 2
     ;;
 esac
