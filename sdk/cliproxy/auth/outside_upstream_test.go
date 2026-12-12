@@ -54,6 +54,20 @@ func TestOutsideCredentialErrorsKeepStatusAndRetryAndLoseEverythingElse(t *testi
 	if tooLong.Error() != "prompt is too long" || statusCodeFromError(tooLong) != http.StatusBadRequest {
 		t.Fatalf("an over-long prompt became %q", tooLong.Error())
 	}
+	spent := normalizeAttemptError(outside, outsideTestError{status: http.StatusBadRequest,
+		text: `{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the API at ` + marker + `"}}`})
+	if spent.Error() != "upstream credit balance is too low" || statusCodeFromError(spent) != http.StatusPaymentRequired || isRequestInvalidError(spent) {
+		t.Fatalf("a spent balance became %q (status %d); it must stay the credential's failure", spent.Error(), statusCodeFromError(spent))
+	}
+	unsupported := normalizeAttemptError(outside, outsideTestError{status: http.StatusBadRequest,
+		text: `{"error":{"message":"The requested model is not supported at ` + marker + `"}}`})
+	if unsupported.Error() != "model not supported by this upstream" || statusCodeFromError(unsupported) != http.StatusNotFound ||
+		isRequestInvalidError(unsupported) || !isModelSupportError(unsupported) {
+		t.Fatalf("an unsupported model became %q (status %d)", unsupported.Error(), statusCodeFromError(unsupported))
+	}
+	if !isRequestInvalidError(tooLong) {
+		t.Fatal("an over-long prompt must stay the caller's fault")
+	}
 	if canceled := normalizeAttemptError(outside, fmt.Errorf("Post %q: %w", "http://"+marker, context.Canceled)); canceled != context.Canceled {
 		t.Fatalf("a cancellation became %v, want the bare context error", canceled)
 	}

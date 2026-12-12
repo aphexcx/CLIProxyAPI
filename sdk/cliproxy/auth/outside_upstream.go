@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -20,17 +21,11 @@ import (
 type outsideUpstreamError struct {
 	status     int
 	retryAfter *time.Duration
-	// promptTooLong keeps the one fact a client acts on in a 400: that the
-	// prompt no longer fits, which starts its compaction.
-	promptTooLong bool
+	// message is chosen here from a fixed set, never taken from the upstream.
+	message string
 }
 
-func (e *outsideUpstreamError) Error() string {
-	if e.promptTooLong {
-		return "prompt is too long"
-	}
-	return fmt.Sprintf("upstream request failed (status %d)", e.status)
-}
+func (e *outsideUpstreamError) Error() string { return e.message }
 
 func (e *outsideUpstreamError) StatusCode() int { return e.status }
 
@@ -71,9 +66,22 @@ func normalizeAttemptError(auth *Auth, err error) error {
 	if status <= 0 {
 		status = http.StatusBadGateway
 	}
-	return &outsideUpstreamError{
-		status:        status,
-		retryAfter:    retryAfterFromError(err),
-		promptTooLong: status == http.StatusBadRequest && strings.Contains(strings.ToLower(err.Error()), "prompt is too long"),
+	replaced := &outsideUpstreamError{status: status, retryAfter: retryAfterFromError(err),
+		message: fmt.Sprintf("upstream request failed (status %d)", status)}
+	// Three facts a 400 can carry decide what happens next, so each keeps a
+	// fixed text and a status the conductor reads the same way: an over-long
+	// prompt stays the caller's (a client compacts on it); a spent credit
+	// balance and an unsupported model stay the credential's, so the request
+	// still moves to another credential.
+	switch {
+	case status == http.StatusBadRequest && strings.Contains(strings.ToLower(err.Error()), "prompt is too long"):
+		replaced.message = "prompt is too long"
+	case clienterror.IsCreditBalanceTooLow(status, err):
+		replaced.status = http.StatusPaymentRequired
+		replaced.message = "upstream credit balance is too low"
+	case isModelSupportError(err):
+		replaced.status = http.StatusNotFound
+		replaced.message = "model not supported by this upstream"
 	}
+	return replaced
 }
