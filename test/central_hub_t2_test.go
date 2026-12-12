@@ -101,6 +101,8 @@ type t2Credential struct {
 	id      string
 	baseURL string
 	attrs   map[string]string
+	// models the credential serves; t2Model when empty.
+	models []*registry.ModelInfo
 }
 
 type t2Hub struct {
@@ -127,7 +129,11 @@ func newT2Hub(t *testing.T, cfg *config.Config, sdk sdkconfig.SDKConfig, creds .
 		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
 			t.Fatalf("Register(%s): %v", cred.id, errRegister)
 		}
-		registry.GetGlobalRegistry().RegisterClient(cred.id, "claude", []*registry.ModelInfo{{ID: t2Model}})
+		models := cred.models
+		if len(models) == 0 {
+			models = []*registry.ModelInfo{{ID: t2Model}}
+		}
+		registry.GetGlobalRegistry().RegisterClient(cred.id, "claude", models)
 		id := cred.id
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	}
@@ -155,7 +161,12 @@ type t2Reply struct {
 
 func (h *t2Hub) send(t *testing.T, clientKey, session string, stream bool) t2Reply {
 	t.Helper()
-	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"hi from %s"}]}`, t2Model, stream, session)
+	return h.sendModel(t, clientKey, session, t2Model, stream)
+}
+
+func (h *t2Hub) sendModel(t *testing.T, clientKey, session, model string, stream bool) t2Reply {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"hi from %s"}]}`, model, stream, session)
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Claude-Code-Session-Id", session)
@@ -427,5 +438,87 @@ func TestClientKeyNotAllowedAGroupNeverReachesIt(t *testing.T) {
 	}
 	if reply := hub.send(t, "key-without-policy", "allow-open", true); reply.status != http.StatusOK || outside.calls.Load() != 1 {
 		t.Fatalf("a key without a policy: status %d, outside calls %d; want today's behavior (every group)", reply.status, outside.calls.Load())
+	}
+}
+
+// An outside group's SSE error event, mid-stream or as its first event, and
+// its response headers reach no caller: the caller reads the fixed error.
+func TestOutsideGroupStreamErrorEventAndHeadersReachNoCaller(t *testing.T) {
+	marker := fmt.Sprintf("outside-sse-marker-%d", time.Now().UnixNano())
+	errorEvent := "event: error\n" +
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"balancer ` + marker + ` overloaded"}}` + "\n\n"
+	messageStart := t2AnswerSSE[:strings.Index(t2AnswerSSE, "event: content_block_start")]
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "error event after message_start", body: messageStart + errorEvent},
+		{name: "error event as the first event", body: errorEvent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("X-Upstream-Host", marker+".example")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(upstream.Close)
+			hub := newT2Hub(t, &config.Config{DisableErrorLogs: true}, sdkconfig.SDKConfig{PassthroughHeaders: true},
+				t2Credential{id: "t2-outside-sse-" + strings.ReplaceAll(tc.name, " ", "-"), baseURL: upstream.URL,
+					attrs: map[string]string{coreauth.OutsideAttribute: "true", coreauth.CredentialGroupAttribute: "outside-a"}})
+			reply := hub.send(t, "box-key", "outside-sse-error", true)
+			if strings.Contains(reply.body, marker) {
+				t.Fatalf("status %d: the caller's body names the outside upstream:\n%s", reply.status, reply.body)
+			}
+			for key, values := range reply.headers {
+				if strings.Contains(key+strings.Join(values, ","), marker) {
+					t.Fatalf("header %s names the outside upstream", key)
+				}
+			}
+			if !strings.Contains(reply.body, "upstream request failed (status ") {
+				t.Fatalf("status %d body %q, want the fixed error", reply.status, reply.body)
+			}
+		})
+	}
+}
+
+// A per-model token cap counts the model the request was admitted for, so
+// `auto` and the CLI's [1m] spelling cannot slip past it.
+func TestPerModelTokenCapStopsAutoAndTheOneMillionSpelling(t *testing.T) {
+	cases := []struct {
+		name      string
+		served    *registry.ModelInfo
+		requested string
+	}{
+		// The newest registered model is what `auto` resolves to.
+		{name: "auto", served: &registry.ModelInfo{ID: "claude-t2-auto-model", Created: 1 << 42}, requested: "auto"},
+		{name: "one-million spelling", served: &registry.ModelInfo{ID: "claude-opus-4-6"}, requested: "claude-opus-4-6[1m]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newStandInUpstream(t, modeAnswer)
+			key := "box-model-cap-" + strings.ReplaceAll(tc.name, " ", "-")
+			cfg := &config.Config{}
+			// Each answer counts 5 input and 5 output tokens: one call reaches 10.
+			cfg.APIKeyPolicies = map[string]config.APIKeyPolicy{key: {Label: key,
+				MonthlyCaps: map[string]config.MonthlyCap{"central": {Tokens: 10}}}}
+			hub := newT2Hub(t, cfg, sdkconfig.SDKConfig{},
+				t2Credential{id: "t2-model-cap-" + strings.ReplaceAll(tc.name, " ", "-"), baseURL: upstream.server.URL,
+					attrs: map[string]string{coreauth.CredentialGroupAttribute: "central"}, models: []*registry.ModelInfo{tc.served}})
+			meterThisHub(t, hub.manager)
+			first := hub.sendModel(t, key, key+"-1", tc.requested, true)
+			if first.status != http.StatusOK {
+				t.Fatalf("first call: status %d body %q, want it served under the cap", first.status, first.body)
+			}
+			waitForMeteredCalls(t, hub.manager, key, 1)
+			second := hub.sendModel(t, key, key+"-2", tc.requested, true)
+			if second.status != http.StatusTooManyRequests || !strings.Contains(second.body, "monthly cap reached") {
+				t.Fatalf("past the cap: status %d body %q, upstream calls %d; want 429 monthly cap reached", second.status, second.body, upstream.calls.Load())
+			}
+			if upstream.calls.Load() != 1 {
+				t.Fatalf("the upstream was called %d times, want once", upstream.calls.Load())
+			}
+		})
 	}
 }

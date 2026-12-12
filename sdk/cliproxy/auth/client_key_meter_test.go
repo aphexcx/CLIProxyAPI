@@ -209,3 +209,59 @@ func TestClientKeyMeterSavesAndReadsAMonthPastTenThousandRows(t *testing.T) {
 func twoDigits(n int) string {
 	return string(rune('0'+n/10)) + string(rune('0'+n%10))
 }
+
+// A ledger the meter cannot read is moved aside under a new name and never
+// saved over, and the log says where it went.
+func TestUnreadableMeterLedgerSurvivesTheNextSaveBesideTheNewOne(t *testing.T) {
+	cases := []struct {
+		name     string
+		contents string
+	}{
+		{name: "unsupported version", contents: `{"version":99,"rows":[{"key":"k","group":"outside-a","model":"m","day":"2026-12-01","requests":7}]}`},
+		{name: "damaged json", contents: `{"version":1,"rows":[{"key":"k","gro`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			previousHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+			hook := logtest.NewGlobal()
+			t.Cleanup(func() { log.StandardLogger().ReplaceHooks(previousHooks) })
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml.client-key-usage")
+			if errWrite := os.WriteFile(path, []byte(tc.contents), 0o600); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			m := newMeterHub(t, &config.Config{})
+			m.StartClientKeyMeter(context.Background(), path)
+			m.ClientKeyMeterPlugin().HandleUsage(context.Background(), meterRecord("box-key-unreadable", time.Now(), 10, 10))
+			m.StopClientKeyMeter()
+
+			entries, errList := os.ReadDir(dir)
+			if errList != nil {
+				t.Fatal(errList)
+			}
+			var keptAside string
+			for _, entry := range entries {
+				data, errRead := os.ReadFile(filepath.Join(dir, entry.Name()))
+				if errRead == nil && entry.Name() != filepath.Base(path) && string(data) == tc.contents {
+					keptAside = entry.Name()
+				}
+			}
+			if keptAside == "" {
+				t.Fatalf("the unreadable ledger was not kept beside the new one; the directory holds %v", entries)
+			}
+			saved, errRead := os.ReadFile(path)
+			if errRead != nil || !strings.Contains(string(saved), `"version":1`) {
+				t.Fatalf("the new ledger = %q (%v), want this run's usage saved under the usual name", saved, errRead)
+			}
+			said := false
+			for _, entry := range hook.AllEntries() {
+				if text, _ := entry.String(); strings.Contains(text, keptAside) && entry.Level <= log.WarnLevel {
+					said = true
+				}
+			}
+			if !said {
+				t.Fatalf("no warn line names %s, where the unreadable ledger went", keptAside)
+			}
+		})
+	}
+}
