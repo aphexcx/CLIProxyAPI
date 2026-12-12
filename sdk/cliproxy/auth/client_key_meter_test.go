@@ -148,3 +148,64 @@ func TestClientKeyWithoutPolicyKeepsEveryGroupAndHasNoCap(t *testing.T) {
 		t.Fatalf("rows = %+v, want one uncapped row named by a short hash", rows)
 	}
 }
+
+// BenchmarkClientKeyMeterSaveOfABusyMonth measures one save of a month with 40
+// keys, 3 groups, 4 models and 31 days (14,880 rows); the meter saves at most
+// once a second, and only after a change.
+func BenchmarkClientKeyMeterSaveOfABusyMonth(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "config.yaml.client-key-usage")
+	meter := &clientKeyMeter{path: path}
+	fillBusyMonth(meter)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		meter.mu.Lock()
+		meter.dirty = true
+		meter.mu.Unlock()
+		meter.save()
+	}
+	b.StopTimer()
+	if info, errStat := os.Stat(path); errStat == nil {
+		b.ReportMetric(float64(info.Size()), "file-bytes")
+	}
+}
+
+// fillBusyMonth fills a meter with 40 keys, 3 groups, 4 models and 31 days: 14,880 rows.
+func fillBusyMonth(meter *clientKeyMeter) {
+	month := time.Now().UTC().Format("2006-01")
+	for key := 0; key < 40; key++ {
+		for _, group := range []string{"outside-a", "claude-oauth", "central"} {
+			for _, model := range []string{"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+				for day := 1; day <= 31; day++ {
+					meter.addLocked(ClientKeyID(string(rune('a'+key))), group, model, month+"-"+twoDigits(day),
+						ClientKeyUsage{Requests: 900, InputTokens: 1 << 20, OutputTokens: 1 << 18, CacheReadTokens: 1 << 24, CacheWriteTokens: 1 << 20})
+				}
+			}
+		}
+	}
+}
+
+func TestClientKeyMeterSavesAndReadsAMonthPastTenThousandRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml.client-key-usage")
+	full := &clientKeyMeter{path: path}
+	fillBusyMonth(full)
+	full.dirty = true
+	full.save()
+	if full.dirty || full.failing {
+		t.Fatal("a month of 14,880 rows was not saved")
+	}
+	read := &clientKeyMeter{path: path}
+	if errLoad := read.load(); errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	if len(read.days) != 14880 {
+		t.Fatalf("read back %d rows, want 14,880", len(read.days))
+	}
+	got := read.monthToDate(ClientKeyID("a"), "central", "claude-opus-5-5", time.Now())
+	if got.Requests != 31*900 {
+		t.Fatalf("month to date = %+v, want 31 days of 900 requests", got)
+	}
+}
+
+func twoDigits(n int) string {
+	return string(rune('0'+n/10)) + string(rune('0'+n%10))
+}

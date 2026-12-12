@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
@@ -23,7 +23,9 @@ import (
 // per model and UTC day, and keeps it on disk so a restart loses nothing. It
 // is fed by the usage records every upstream call already publishes, and it
 // is what monthly caps are checked against. The file names a key only by the
-// SHA-256 of the key (ClientKeyID): no key in clear, no prompt, no token.
+// SHA-256 of the key (ClientKeyID): no key in clear, no prompt, no token. It is
+// written with encoding/json: the hub's faster encoder refuses an array of
+// 10,000 rows, which a busy month passes.
 const (
 	clientKeyMeterFileVersion = 1
 	// clientKeyMeterSaveInterval bounds what a crash loses; a clean stop saves at once.
