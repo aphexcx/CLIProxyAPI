@@ -432,3 +432,249 @@ func TestBootRefusesRemoteManagementTurnedOn(t *testing.T) {
 		t.Fatalf("entrypoint succeeded on a config with allow-remote on:\n%s", out)
 	}
 }
+
+// filesHolding lists the files under dir whose bytes contain needle.
+func filesHolding(t *testing.T, dir, needle string) []string {
+	t.Helper()
+	var found []string
+	errWalk := filepath.Walk(dir, func(path string, info os.FileInfo, errInfo error) error {
+		if errInfo != nil {
+			return errInfo
+		}
+		if info.IsDir() {
+			return nil
+		}
+		data, errRead := os.ReadFile(path)
+		if errRead != nil {
+			return errRead
+		}
+		if bytes.Contains(data, []byte(needle)) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if errWalk != nil {
+		t.Fatalf("walk %s: %v", dir, errWalk)
+	}
+	return found
+}
+
+func TestFirstBootWithOutsideGroupLeavesNoPlaintextSecret(t *testing.T) {
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.mustRun()
+
+	if _, errStat := os.Lstat(b.configPath() + ".prev"); !os.IsNotExist(errStat) {
+		t.Fatalf("first boot kept a previous config beside the first one: %v", errStat)
+	}
+	if n := len(b.load().ClaudeKey); n != 1 {
+		t.Fatalf("claude API-key entries after first boot = %d, want the outside group", n)
+	}
+	b.hubStart()
+	if found := filesHolding(t, b.dataDir, testManagementSecret); len(found) != 0 {
+		t.Fatalf("the plaintext management secret is left on the volume after the hub's start: %v", found)
+	}
+}
+
+func TestPreviousConfigNeverKeepsAnUnhashedSecret(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	// The hub never started (so never hashed the secret); the next boot adds
+	// the outside group.
+	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.mustRun()
+	if n := len(b.load().ClaudeKey); n != 1 {
+		t.Fatalf("claude API-key entries = %d, want the outside group", n)
+	}
+	b.hubStart()
+	if found := filesHolding(t, b.dataDir, testManagementSecret); len(found) != 0 {
+		t.Fatalf("the plaintext management secret is left on the volume after the hub's start: %v", found)
+	}
+}
+
+func TestOutsidePrefixMustBeOneSafeSegment(t *testing.T) {
+	for _, prefix := range []string{"team/outside", "///", "/outside", "out side", "out:side", "claude-sonnet-5-5", "Claude"} {
+		t.Run(prefix, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = prefix
+			out := b.mustRun()
+			if n := len(b.load().ClaudeKey); n != 0 {
+				t.Fatalf("prefix %q: claude API-key entries = %d, want none", prefix, n)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("prefix %q: the log does not say the outside group was not applied:\n%s", prefix, out)
+			}
+			if strings.Contains(string(b.read()), "test-outside-key") {
+				t.Fatalf("prefix %q: the outside key is in the config", prefix)
+			}
+		})
+	}
+	for _, prefix := range []string{"outside", "outside.v2_b-1"} {
+		t.Run(prefix, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = prefix
+			b.mustRun()
+			cfg := b.load()
+			if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Prefix != prefix {
+				t.Fatalf("prefix %q: the hub's loader read %d entries, want one with that prefix", prefix, len(cfg.ClaudeKey))
+			}
+		})
+	}
+}
+
+func TestFirstBootRefusesASecretTheHubCannotHash(t *testing.T) {
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_MANAGEMENT_SECRET"] = strings.Repeat("s", 73)
+	if out, errRun := b.run(); errRun == nil {
+		t.Fatalf("entrypoint succeeded with a 73-byte management secret:\n%s", out)
+	}
+	if _, errStat := os.Stat(b.configPath()); !os.IsNotExist(errStat) {
+		t.Fatalf("a config was written with a 73-byte management secret: %v", errStat)
+	}
+
+	b.env["CENTRAL_HUB_MANAGEMENT_SECRET"] = strings.Repeat("s", 72)
+	b.mustRun()
+	b.hubStart()
+}
+
+func TestOutsidePriorityTheHubCannotReadAddsNoGroup(t *testing.T) {
+	for _, priority := range []string{"9223372036854775808", "-9223372036854775809", "99999999999999999999999", "1.5", "+1"} {
+		t.Run(priority, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.env["CENTRAL_HUB_OUTSIDE_PRIORITY"] = priority
+			out := b.mustRun()
+			if n := len(b.load().ClaudeKey); n != 0 {
+				t.Fatalf("priority %q: claude API-key entries = %d, want none", priority, n)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("priority %q: the log does not say the outside group was not applied:\n%s", priority, out)
+			}
+		})
+	}
+	for priority, want := range map[string]int{"-9223372036854775808": -9223372036854775808, "9223372036854775807": 9223372036854775807, "08": 8, "-3": -3} {
+		t.Run(priority, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
+			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.env["CENTRAL_HUB_OUTSIDE_PRIORITY"] = priority
+			b.mustRun()
+			cfg := b.load()
+			if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Priority != want {
+				t.Fatalf("priority %q: the hub's loader read %d entries, want one with priority %d", priority, len(cfg.ClaudeKey), want)
+			}
+		})
+	}
+}
+
+func TestBootRefusesADotEnvOnTheVolume(t *testing.T) {
+	// The hub runs from the data dir and loads ./.env ahead of everything,
+	// so a MANAGEMENT_PASSWORD there would get past the environment check.
+	first := newBoot(t)
+	if errMkdir := os.MkdirAll(first.dataDir, 0o700); errMkdir != nil {
+		t.Fatalf("mkdir: %v", errMkdir)
+	}
+	if errWrite := os.WriteFile(filepath.Join(first.dataDir, ".env"), []byte("MANAGEMENT_PASSWORD=x\n"), 0o600); errWrite != nil {
+		t.Fatalf("write .env: %v", errWrite)
+	}
+	if out, errRun := first.run(); errRun == nil {
+		t.Fatalf("first boot succeeded with a .env on the volume:\n%s", out)
+	}
+	if _, errStat := os.Stat(first.configPath()); !os.IsNotExist(errStat) {
+		t.Fatalf("a config was written with a .env on the volume: %v", errStat)
+	}
+
+	later := newBoot(t)
+	later.mustRun()
+	if errWrite := os.WriteFile(filepath.Join(later.dataDir, ".env"), []byte("MANAGEMENT_PASSWORD=x\n"), 0o600); errWrite != nil {
+		t.Fatalf("write .env: %v", errWrite)
+	}
+	if out, errRun := later.run(); errRun == nil {
+		t.Fatalf("a later boot succeeded with a .env on the volume:\n%s", out)
+	}
+}
+
+func TestBootRefusesAnotherConfigSourceInTheEnvironment(t *testing.T) {
+	// Each of these makes the hub load its config from somewhere other than
+	// the file this entrypoint checked.
+	for _, name := range []string{"HOME_JWT", "home_jwt", "PGSTORE_DSN", "pgstore_dsn", "GITSTORE_GIT_URL", "OBJECTSTORE_ENDPOINT"} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env[name] = "x"
+			if out, errRun := b.run(); errRun == nil {
+				t.Fatalf("entrypoint succeeded with %s set:\n%s", name, out)
+			}
+		})
+	}
+}
+
+// adminWithStubCurl runs admin.sh with a curl stand-in on PATH that answers
+// every GET with keysJSON and records every mutation instead of sending it.
+func adminWithStubCurl(t *testing.T, keysJSON, stdin string, args ...string) (out string, errRun error, mutations string) {
+	t.Helper()
+	for _, tool := range []string{"sh", "python3"} {
+		if _, errLook := exec.LookPath(tool); errLook != nil {
+			t.Skipf("admin.sh needs %s, as in the image: %v", tool, errLook)
+		}
+	}
+	dir, errAbs := filepath.Abs(".")
+	if errAbs != nil {
+		t.Fatalf("abs: %v", errAbs)
+	}
+	stub := t.TempDir()
+	list := filepath.Join(stub, "keys.json")
+	record := filepath.Join(stub, "mutations")
+	if errWrite := os.WriteFile(list, []byte(keysJSON), 0o600); errWrite != nil {
+		t.Fatalf("write keys: %v", errWrite)
+	}
+	curl := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -X ]; then echo mutation >> \"$STUB_RECORD\"; exit 0; fi\ndone\ncat \"$STUB_LIST\"\n"
+	if errWrite := os.WriteFile(filepath.Join(stub, "curl"), []byte(curl), 0o700); errWrite != nil {
+		t.Fatalf("write curl stand-in: %v", errWrite)
+	}
+	cmd := exec.Command("sh", append([]string{filepath.Join(dir, "admin.sh")}, args...)...)
+	cmd.Env = []string{
+		"PATH=" + stub + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"CENTRAL_HUB_MANAGEMENT_SECRET=dummy-test-secret",
+		"STUB_LIST=" + list,
+		"STUB_RECORD=" + record,
+	}
+	cmd.Stdin = strings.NewReader(stdin)
+	combined, errRun := cmd.CombinedOutput()
+	recorded, errRead := os.ReadFile(record)
+	if errRead != nil && !os.IsNotExist(errRead) {
+		t.Fatalf("read mutations: %v", errRead)
+	}
+	return string(combined), errRun, string(recorded)
+}
+
+func TestAdminKeyDeleteRefusesWhenNoOtherKeyWouldRemain(t *testing.T) {
+	// The hub deletes every entry equal to the value (after trimming), and a
+	// list with no usable key left serves every caller.
+	for name, keys := range map[string]string{
+		"the same key twice":        `{"api-keys":["K","K"]}`,
+		"the key and its padding":   `{"api-keys":[" K ","K"]}`,
+		"the key and a blank entry": `{"api-keys":["K","  "]}`,
+		"the key alone":             `{"api-keys":["K"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, errRun, mutations := adminWithStubCurl(t, keys, "K\n", "key-delete")
+			if errRun == nil {
+				t.Fatalf("key-delete succeeded on %s:\n%s", keys, out)
+			}
+			if mutations != "" {
+				t.Fatalf("key-delete sent a DELETE on %s", keys)
+			}
+		})
+	}
+	out, errRun, mutations := adminWithStubCurl(t, `{"api-keys":["G","K","K"]}`, "K\n", "key-delete")
+	if errRun != nil || mutations != "mutation\n" {
+		t.Fatalf("key-delete with another key left: err %v, mutations %q\n%s", errRun, mutations, out)
+	}
+}

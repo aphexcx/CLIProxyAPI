@@ -10,7 +10,7 @@
 #                    that the count went up by one, and print the key once
 #   key-append       append the box key read from stdin (a key revoked and given back)
 #   key-delete       delete the box key read from stdin (DELETE ?value=); refuses
-#                    to leave the list with fewer than one key
+#                    when no other usable key would remain
 #   get <path>       GET a management path, e.g. /v0/management/anthropic-auth-url
 #   post <path>      POST stdin as JSON to a management path
 #   put <path>       PUT stdin as JSON to a management path (a PUT replaces a whole list)
@@ -58,8 +58,19 @@ case "${1:-}" in
     read -r key
     [ -n "$key" ] || { echo "no key on stdin" >&2; exit 1; }
     before=$(count)
-    if [ "$before" -le 1 ]; then
-      echo "refusing: the list would be empty and the hub would serve every caller" >&2
+    # The hub deletes every entry equal to the value after trimming, and skips
+    # blank entries: count the usable keys that would remain. The key reaches
+    # python on stdin, ahead of the list.
+    left=$({ printf '%s\n' "$key"; call "$base/v0/management/api-keys"; } | python3 -I -c '
+import json, sys
+key = sys.stdin.readline().strip()
+keys = json.load(sys.stdin)["api-keys"]
+print(len({k.strip() for k in keys if isinstance(k, str) and k.strip() and k.strip() != key}))')
+    case "$left" in
+      '' | *[!0-9]*) echo "refusing: could not count the keys that would remain" >&2; exit 1 ;;
+    esac
+    if [ "$left" -lt 1 ]; then
+      echo "refusing: no other key would remain, and the hub would serve every caller" >&2
       exit 1
     fi
     call -X DELETE -G --data-urlencode "value=$key" "$base/v0/management/api-keys" >/dev/null

@@ -3,15 +3,21 @@
 
 entrypoint.sh runs this at every boot. It:
 
-1. renders <data dir>/config.yaml from config.template.yaml at the FIRST boot
-   only (mode 0600), from CENTRAL_HUB_MANAGEMENT_SECRET;
-2. manages the one top-level block it owns, `api-keys` (the outside group),
-   from CENTRAL_HUB_OUTSIDE_BASE_URL and CENTRAL_HUB_OUTSIDE_API_KEY: written
-   when both are set, removed when they are not. Every candidate is parsed and
-   compared with the saved file before it replaces it, and the saved file is
-   kept beside it as config.yaml.prev; a candidate that fails leaves the saved
-   file in place and the hub starts on it;
-3. refuses to let the hub start on a config that would open management to
+1. refuses to go on when anything but <data dir>/config.yaml could configure
+   the hub: MANAGEMENT_PASSWORD, a store or control-plane selector in the
+   environment, or a <data dir>/.env (the hub loads ./.env at its start);
+2. renders <data dir>/config.yaml from config.template.yaml at the FIRST boot
+   only (mode 0600), from CENTRAL_HUB_MANAGEMENT_SECRET, with the outside
+   group already in it when its secrets are set: one write, checked in full
+   before it is made, and no previous file;
+3. at every later boot, manages the one top-level block it owns, `api-keys`
+   (the outside group), from CENTRAL_HUB_OUTSIDE_BASE_URL and
+   CENTRAL_HUB_OUTSIDE_API_KEY: written when both are set, removed when they
+   are not. Every candidate is parsed and compared with the saved file before
+   it replaces it, and the saved file is kept beside it as config.yaml.prev
+   (never while it still holds the management secret unhashed); a candidate
+   that fails leaves the saved file in place and the hub starts on it;
+4. refuses to let the hub start on a config that would open management to
    remote callers or serve every caller.
 
 It never touches client keys or seats, and it never prints a secret.
@@ -33,6 +39,19 @@ BEGIN_LINE = BEGIN + " (entrypoint.sh rewrites this block at every boot from the
 END_LINE = END + "\n"
 OWNED_LINE = re.compile(r"""^(api-keys|"api-keys"|'api-keys')\s*:""")
 PLACEHOLDER = re.compile(r"@[A-Z_]+@")
+# The hub drops a prefix that holds a slash (its models are then published
+# unprefixed), so the prefix is one segment.
+PREFIX = re.compile(r"[A-Za-z0-9._-]+")
+# The hub reads a priority into a 64-bit int.
+PRIORITY = re.compile(r"-?[0-9]{1,19}")
+PRIORITY_MIN, PRIORITY_MAX = -(2 ** 63), 2 ** 63 - 1
+# bcrypt hashes at most 72 bytes; the hub refuses a longer plaintext secret.
+SECRET_MAX_BYTES = 72
+# The hub's own test for a secret it has already hashed.
+BCRYPT = re.compile(r"\$2[aby]\$..\$[./A-Za-z0-9]{53}")
+# Environment names that make the hub load its config from somewhere else
+# (cmd/server/main.go reads each in upper and lower case).
+OTHER_SOURCE = re.compile(r"(?i)HOME_JWT|(PGSTORE|GITSTORE|OBJECTSTORE)_.+")
 
 
 class Refused(Exception):
@@ -93,6 +112,9 @@ def fill(template, values):
 def render_first_boot(template, management_secret, auth_dir):
     if not management_secret:
         raise Refused("CENTRAL_HUB_MANAGEMENT_SECRET is empty or unset; no config rendered")
+    if len(management_secret.encode("utf-8")) > SECRET_MAX_BYTES:
+        raise Refused("CENTRAL_HUB_MANAGEMENT_SECRET is longer than %d bytes; the hub cannot hash it, no config rendered"
+                      % SECRET_MAX_BYTES)
     text = fill(template, {
         "MANAGEMENT_SECRET": quote(management_secret),
         "GUARD_KEY": quote(secrets.token_hex(32)),
@@ -112,15 +134,15 @@ def outside_block(template_dir, env):
         log("only one of CENTRAL_HUB_OUTSIDE_BASE_URL and CENTRAL_HUB_OUTSIDE_API_KEY is set: no outside group")
         return None
     priority = env.get("CENTRAL_HUB_OUTSIDE_PRIORITY", "1").strip()
-    if not re.fullmatch(r"-?[0-9]+", priority):
-        raise Refused("CENTRAL_HUB_OUTSIDE_PRIORITY is not an integer")
+    if not PRIORITY.fullmatch(priority) or not PRIORITY_MIN <= int(priority) <= PRIORITY_MAX:
+        raise Refused("CENTRAL_HUB_OUTSIDE_PRIORITY is not an integer the hub can read (64-bit)")
     with open(os.path.join(template_dir, "outside-group.template.yaml"), encoding="utf-8") as handle:
         template = handle.read()
     return fill(template, {
         "OUTSIDE_BASE_URL": quote(base_url),
         "OUTSIDE_API_KEY": quote(api_key),
         "OUTSIDE_PREFIX": quote(outside_prefix(env)),
-        "OUTSIDE_PRIORITY": priority,
+        "OUTSIDE_PRIORITY": str(int(priority)),
     })
 
 
@@ -128,6 +150,12 @@ def outside_prefix(env):
     prefix = env.get("CENTRAL_HUB_OUTSIDE_PREFIX", "outside").strip()
     if not prefix:
         raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX is empty; the prefix marks the group this entrypoint owns")
+    if not PREFIX.fullmatch(prefix):
+        raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX is not one segment of letters, digits, '.', '_' and '-' "
+                      "(the hub drops a prefix with a slash and publishes the group's models unprefixed)")
+    if prefix.lower().startswith("claude"):
+        raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX starts with 'claude' (the hub publishes a model unprefixed "
+                      "when the prefix equals its id)")
     return prefix
 
 
@@ -266,31 +294,72 @@ def read(path):
         return handle.read()
 
 
-def prepare(data_dir, template_dir, env):
+def refuse_other_sources(data_dir, env):
+    """Refuse when anything but the config file this script checks could configure the hub."""
     if env.get("MANAGEMENT_PASSWORD", "").strip():
         raise Refused("MANAGEMENT_PASSWORD is set; it would open management to remote callers")
-    config_path = os.path.join(data_dir, "config.yaml")
-    auth_dir = os.path.join(data_dir, "auths")
-    os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+    for name in sorted(env):
+        if OTHER_SOURCE.fullmatch(name) and env[name].strip():
+            raise Refused("%s is set; the hub would load its config from somewhere other than config.yaml" % name)
+    if os.path.lexists(os.path.join(data_dir, ".env")):
+        raise Refused("%s/.env exists; the hub would load it at its start, past these checks" % data_dir)
 
-    if not os.path.exists(config_path):
-        template = read(os.path.join(template_dir, "config.template.yaml"))
-        text = render_first_boot(template, env.get("CENTRAL_HUB_MANAGEMENT_SECRET", "").strip(), auth_dir)
-        write_0600(config_path, text)
-        log("first boot: rendered config.yaml (0600) from the template")
 
+def unhashed_secret(doc):
+    """True when the config holds a management secret the hub has not hashed yet."""
+    management = doc.get("management") if isinstance(doc.get("management"), dict) else {}
+    secret = management.get("secret-key")
+    return isinstance(secret, str) and secret.strip() != "" and not BCRYPT.fullmatch(secret)
+
+
+def first_boot(config_path, template_dir, auth_dir, env):
+    """Write the first config once, outside group included, checked in full first."""
+    template = read(os.path.join(template_dir, "config.template.yaml"))
+    text = render_first_boot(template, env.get("CENTRAL_HUB_MANAGEMENT_SECRET", "").strip(), auth_dir)
+    try:
+        text = compose(text, parse(text, "the rendered config template"), outside_block(template_dir, env), env)
+    except (Refused, OSError) as err:
+        log("outside group not applied: %s; first boot renders the config without it" % err)
+    gate(text)
+    write_0600(config_path, text)
+    log("first boot: rendered config.yaml (0600) from the template")
+    if OWNED_KEY in parse(text, "the first config"):
+        log("outside group written in the first config")
+
+
+def later_boot(config_path, template_dir, env):
+    """Rewrite the owned block when the secrets ask for it, keeping the saved file."""
     current = read(config_path)
     current_doc = parse(current, "the saved config")
     try:
         candidate = compose(current, current_doc, outside_block(template_dir, env), env)
     except (Refused, OSError) as err:
         log("outside group not applied: %s; starting on the previous config" % err)
-        candidate = current
-    if candidate != current:
-        write_0600(config_path + ".prev", current)
+        return
+    if candidate == current:
+        return
+    state = "written" if OWNED_KEY in parse(candidate, "the new config") else "removed"
+    if unhashed_secret(current_doc):
+        # The hub has not started on this file yet; a copy would keep its
+        # management secret in the clear after the hub hashes the live one.
         write_0600(config_path, candidate)
-        state = "written" if OWNED_KEY in parse(candidate, "the new config") else "removed"
-        log("outside group %s; the previous config is kept as config.yaml.prev" % state)
+        log("outside group %s; no previous config kept (its management secret is not hashed yet)" % state)
+        return
+    write_0600(config_path + ".prev", current)
+    write_0600(config_path, candidate)
+    log("outside group %s; the previous config is kept as config.yaml.prev" % state)
+
+
+def prepare(data_dir, template_dir, env):
+    refuse_other_sources(data_dir, env)
+    config_path = os.path.join(data_dir, "config.yaml")
+    auth_dir = os.path.join(data_dir, "auths")
+    os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+
+    if os.path.exists(config_path):
+        later_boot(config_path, template_dir, env)
+    else:
+        first_boot(config_path, template_dir, auth_dir, env)
 
     gate(read(config_path))
     os.chmod(config_path, 0o600)
