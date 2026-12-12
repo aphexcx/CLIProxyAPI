@@ -223,8 +223,10 @@ api-keys:
 
     # ---- requests --------------------------------------------------------
 
-    def raw(self, session, model=MODEL, window=20.0, port=BOX_PORT, key=BOX_CLIENT_KEY):
+    def raw(self, session, model=MODEL, window=20.0, port=None, key=BOX_CLIENT_KEY):
         """A Messages request shaped as Claude Code's, streamed; returns what the BOX did."""
+        # Read at call time: --port-offset moves BOX_PORT after this module loads.
+        port = BOX_PORT if port is None else port
         body = {
             "model": model, "max_tokens": 64, "stream": True,
             "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
@@ -303,34 +305,47 @@ api-keys:
         return {"exit": code, "seconds": round(time.time() - start, 2), "served_by": served_by(text),
                 "text": summarize(text)}
 
-    def until_served(self, session, limit=150):
-        """Seconds until the BOX serves again after a fault is lifted."""
-        start = time.time()
+    def until_served(self, session, limit=None):
+        """Seconds until the BOX serves again after a fault is lifted, and the last answer before."""
+        limit = self.args.recovery_limit if limit is None else limit
+        start, last = time.time(), None
         while time.time() - start < limit:
             got = self.raw(session, window=10)
             if got["status"] == 200 and got["served_by"]:
                 return {"seconds": round(time.time() - start, 2), "served_by": got["served_by"]}
+            last = {"status": got["status"], "text": got["text"][:200]}
             time.sleep(2)
-        return {"seconds": None, "note": "not served within %d s" % limit}
+        return {"seconds": None, "note": "not served within %d s" % limit, "last": last}
 
-    def leaks(self):
-        """Which of the two addresses appear in the BOX's logs and error logs."""
+    def mark(self):
+        """Where the BOX's logs stand now, so leaks() reads only what a row adds."""
+        try:
+            size = os.path.getsize(self.path("logs", "box-hub.log"))
+        except OSError:
+            size = 0
+        return time.time(), size
+
+    def leaks(self, since):
+        """Which of the two addresses appear in what the BOX logged since `since` (from mark())."""
+        started, offset = since
         found = {}
         for label, address in ADDRESSES.items():
             hits = []
             for root, _, files in os.walk(self.path("box")):
                 for name in files:
-                    if name.endswith(".yaml"):
-                        continue
                     full = os.path.join(root, name)
+                    if name.endswith(".yaml") or os.path.getmtime(full) < started:
+                        continue
                     try:
                         if address in open(full, encoding="utf-8", errors="replace").read():
                             hits.append(os.path.relpath(full, self.work))
                     except OSError:
                         pass
             try:
-                if address in open(self.path("logs", "box-hub.log"), encoding="utf-8", errors="replace").read():
-                    hits.append("logs/box-hub.log")
+                with open(self.path("logs", "box-hub.log"), encoding="utf-8", errors="replace") as handle:
+                    handle.seek(offset)
+                    if address in handle.read():
+                        hits.append("logs/box-hub.log")
             except OSError:
                 pass
             found[label] = sorted(set(hits))
@@ -367,12 +382,13 @@ api-keys:
         """s1..s6: one fault on the central side, seatless or with a ready seat."""
         self.restart(seated)
         session = str(uuid.uuid4())
+        since = self.mark()
         lift = (lambda: None) if kind == "serving" else self.fault(kind)
         session_view = self.claude(session, "Reply with one word.")
         raw_view = self.raw(str(uuid.uuid4()), window=self.args.raw_window)
         next_view = self.raw(str(uuid.uuid4()), window=20)
         turn2 = self.claude(session, "And again.", resume=True) if seated and session_view else None
-        leaks = self.leaks() if kind in ("stopped", "hang") else None
+        leaks = self.leaks(since) if kind in ("stopped", "hang") else None
         lift()
         recovery = self.until_served(str(uuid.uuid4())) if kind != "serving" else None
         self.record(name, seated=seated, fault=kind, session=session_view, raw=raw_view, next=next_view,
@@ -407,10 +423,12 @@ api-keys:
             label = "seatless-" + status
             if want(label):
                 self.restart(False)
+                since = self.mark()
                 lift = self.fault(status)
                 got = self.raw(str(uuid.uuid4()), window=60)
                 lift()
-                self.record(label, fault=status, raw=got, leaks=self.leaks())
+                recovery = self.until_served(str(uuid.uuid4()))
+                self.record(label, fault=status, raw=got, recovery=recovery, leaks=self.leaks(since))
         if want("r1-cold"):
             self.restart(True)
             self.record("r1-cold", raw=self.raw(str(uuid.uuid4())), note="seat ready, cache cold")
@@ -418,7 +436,7 @@ api-keys:
             self.restart(True)
             self.control(SEAT_UP_PORT, fail_next=1, fail_status=500)
             self.control(CENTRAL_UP_PORT, mode="refuse", refuse_models=["fable"])
-            fable = self.raw(str(uuid.uuid4()), model=FABLE)
+            fable = self.raw(str(uuid.uuid4()), model=FABLE, window=self.args.raw_window)
             now = self.raw(str(uuid.uuid4()))
             time.sleep(65)
             later = self.raw(str(uuid.uuid4()))
@@ -526,8 +544,16 @@ def main(argv):
     parser.add_argument("--claude")
     parser.add_argument("--window", type=int, default=150, help="seconds a claude -p run may take before it is killed")
     parser.add_argument("--raw-window", type=float, default=90, help="seconds a Messages request may take")
+    parser.add_argument("--recovery-limit", type=int, default=150,
+                        help="seconds to wait for the BOX to serve again after a fault is lifted")
+    parser.add_argument("--port-offset", type=int, default=0, help="added to every port, to run proofs side by side")
     parser.add_argument("--rows")
     args = parser.parse_args(argv)
+    if args.port_offset:
+        for name in ("CENTRAL_PORT", "BOX_PORT", "OPEN_PORT", "CENTRAL_UP_PORT", "SEAT_UP_PORT"):
+            globals()[name] += args.port_offset
+        ADDRESSES.update({"central hub": "127.0.0.1:%d" % globals()["CENTRAL_PORT"],
+                          "central upstream": "127.0.0.1:%d" % globals()["CENTRAL_UP_PORT"]})
     proof = Proof(args)
     try:
         proof.run()
