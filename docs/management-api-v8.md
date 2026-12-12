@@ -305,8 +305,9 @@ model). A key without an entry keeps every group and has no cap. Because the
 policies are a map, one key's entry is added with
 `PATCH /config/access/api-key-policies` and removed with
 `DELETE /config/access/api-key-policies/<key>`, and neither touches another key.
-A group is an `api-keys.<provider>[].name`; OAuth credentials form
-`<provider>-oauth`.
+A named group is a Claude API-key group, `api-keys.claude[].name`. API keys of
+every other provider form `<provider>-api-key` whatever their group's name, and
+OAuth credentials form `<provider>-oauth`.
 
 A group a key may not use is never a candidate for its requests. A group on
 which the key has reached a cap is left out until the UTC month turns; when no

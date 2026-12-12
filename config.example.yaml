@@ -145,8 +145,10 @@ access:
   # Optional rules per client key, keyed by the key itself. A key without an
   # entry keeps today's behavior: every credential group, no cap. Being a map,
   # one key's entry is added (PATCH) or removed (DELETE) without touching another's.
-  # A credential group is an api-keys.<provider>[].name; OAuth credentials form
-  # "<provider>-oauth" (for example "claude-oauth").
+  # A named credential group is a Claude API-key group (api-keys.claude[].name).
+  # API keys of every other provider form "<provider>-api-key" whatever their
+  # group's name, and OAuth credentials form "<provider>-oauth" (for example
+  # "claude-oauth").
   # api-key-policies:
   #   "your-api-key-1":
   #     label: "machine-1"                # names the key in usage reads and logs

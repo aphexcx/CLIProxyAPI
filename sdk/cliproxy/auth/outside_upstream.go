@@ -85,3 +85,21 @@ func normalizeAttemptError(auth *Auth, err error) error {
 	}
 	return replaced
 }
+
+// outsideResponseHeaders drops an outside credential's response headers:
+// none of them may reach a caller, on a served turn or with a failure.
+func outsideResponseHeaders(auth *Auth, headers http.Header) http.Header {
+	if IsOutsideCredential(auth) {
+		return nil
+	}
+	return headers
+}
+
+// outsideStreamResult drops an outside credential's stream headers before the
+// stream, or its bootstrap failure, is handed to a caller.
+func outsideStreamResult(auth *Auth, result *cliproxyexecutor.StreamResult) *cliproxyexecutor.StreamResult {
+	if result != nil && IsOutsideCredential(auth) {
+		result.Headers = nil
+	}
+	return result
+}

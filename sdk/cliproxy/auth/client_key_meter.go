@@ -210,13 +210,17 @@ func (m *Manager) ClientKeyMeterPlugin() coreusage.Plugin {
 	return clientKeyMeterPlugin{manager: m}
 }
 
-func (p clientKeyMeterPlugin) HandleUsage(_ context.Context, record coreusage.Record) {
+func (p clientKeyMeterPlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 	if p.manager != nil {
-		p.manager.recordClientKeyUsage(record)
+		p.manager.recordClientKeyUsage(ctx, record)
 	}
 }
 
-func (m *Manager) recordClientKeyUsage(record coreusage.Record) {
+// recordClientKeyUsage charges a usage record to its key, group and model.
+// The model is the accounting model the request was admitted for, so a cap
+// is charged on the same model it is checked on; a record from a request
+// that was never admitted falls back to its requested name.
+func (m *Manager) recordClientKeyUsage(ctx context.Context, record coreusage.Record) {
 	key := strings.TrimSpace(record.APIKey)
 	if m == nil || key == "" {
 		return
@@ -229,11 +233,14 @@ func (m *Manager) recordClientKeyUsage(record coreusage.Record) {
 	if auth, ok := m.GetByID(record.AuthID); ok {
 		group = CredentialGroup(auth)
 	}
-	model := record.Alias
-	if strings.TrimSpace(model) == "" {
-		model = record.Model
+	model, admitted := clientKeyAccountingModelFromContext(ctx)
+	if !admitted {
+		model = record.Alias
+		if strings.TrimSpace(model) == "" {
+			model = record.Model
+		}
+		model = clientKeyAccountingModel(model)
 	}
-	model = strings.ToLower(canonicalModelKey(model))
 	at := record.RequestedAt
 	if at.IsZero() {
 		at = m.clientKeys.clock()
@@ -314,7 +321,7 @@ func (m *Manager) startClientKeyMeter(ctx context.Context, path string, ticks <-
 	}
 	meter.path = path
 	if errLoad := meter.load(); errLoad != nil {
-		log.WithError(errLoad).Warn("client key meter: saved usage not read; counting from zero")
+		meter.setAsideUnreadable(errLoad)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	meter.cancel = cancel
@@ -382,6 +389,26 @@ func (c *clientKeyMeter) load() error {
 		c.addLocked(row.Key, row.Group, row.Model, row.Day, row.ClientKeyUsage)
 	}
 	return nil
+}
+
+// setAsideUnreadable moves a ledger the meter could not read to a new name
+// beside it, so the next save never writes over it, and says where it went.
+// When it cannot be moved, the meter keeps counting in memory only. Caller
+// holds saveMu.
+func (c *clientKeyMeter) setAsideUnreadable(errLoad error) {
+	aside := fmt.Sprintf("%s.unreadable-%s", c.path, c.clock().Format("20060102T150405.000000000Z"))
+	errMove := os.ErrExist
+	if _, errStat := os.Lstat(aside); errors.Is(errStat, os.ErrNotExist) {
+		errMove = os.Rename(c.path, aside)
+	}
+	if errMove != nil {
+		log.WithError(errLoad).WithField("move_error", errMove.Error()).
+			Error("client key meter: saved usage not read and not moved aside; counting from zero in memory only, nothing will be saved over it")
+		c.path = ""
+		return
+	}
+	log.WithError(errLoad).WithField("moved_to", aside).
+		Warn("client key meter: saved usage not read; moved aside to " + filepath.Base(aside) + "; counting from zero")
 }
 
 // keptMonths are the months the file keeps: this one and the one before.

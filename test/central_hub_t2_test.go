@@ -522,3 +522,32 @@ func TestPerModelTokenCapStopsAutoAndTheOneMillionSpelling(t *testing.T) {
 		})
 	}
 }
+
+// An outside group's response headers reach no caller on a served turn
+// either, streamed or not, even with header passthrough on.
+func TestOutsideGroupResponseHeadersReachNoCaller(t *testing.T) {
+	marker := fmt.Sprintf("outside-header-marker-%d", time.Now().UnixNano())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Upstream-Host", marker+".example")
+		_, _ = io.WriteString(w, t2AnswerSSE)
+	}))
+	t.Cleanup(upstream.Close)
+	hub := newT2Hub(t, nil, sdkconfig.SDKConfig{PassthroughHeaders: true},
+		t2Credential{id: "t2-outside-headers", baseURL: upstream.URL,
+			attrs: map[string]string{coreauth.OutsideAttribute: "true", coreauth.CredentialGroupAttribute: "outside-a"}})
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			reply := hub.send(t, "box-key", fmt.Sprintf("outside-headers-%t", stream), stream)
+			if reply.status != http.StatusOK || !strings.Contains(reply.body, "hello from upstream") {
+				t.Fatalf("status %d body %q, want the turn served", reply.status, reply.body)
+			}
+			for key, values := range reply.headers {
+				if strings.Contains(key+strings.Join(values, ","), marker) {
+					t.Fatalf("header %s names the outside upstream", key)
+				}
+			}
+		})
+	}
+}

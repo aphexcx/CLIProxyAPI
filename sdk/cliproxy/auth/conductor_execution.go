@@ -1459,6 +1459,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			startExec := time.Now()
 			var preRefreshExecErr error
 			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
+			resp.Headers = outsideResponseHeaders(auth, resp.Headers)
 			errExec = normalizeAttemptError(auth, errExec)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1480,6 +1481,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					resp.Headers = outsideResponseHeaders(auth, resp.Headers)
 					errExec = normalizeAttemptError(auth, errExec)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1765,6 +1767,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			startExec := time.Now()
 			var preRefreshExecErr error
 			resp, errExec := executor.CountTokens(execCtx, auth, execReq, execOpts)
+			resp.Headers = outsideResponseHeaders(auth, resp.Headers)
 			errExec = normalizeAttemptError(auth, errExec)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1786,6 +1789,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+					resp.Headers = outsideResponseHeaders(auth, resp.Headers)
 					errExec = normalizeAttemptError(auth, errExec)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)

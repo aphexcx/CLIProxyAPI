@@ -139,7 +139,7 @@ func TestClientKeyUsageReadShowsTheEightyPercentMark(t *testing.T) {
 func TestClientKeyWithoutPolicyKeepsEveryGroupAndHasNoCap(t *testing.T) {
 	m := newMeterHub(t, &config.Config{})
 	ctx := usage.WithAPIKey(context.Background(), "key-without-policy")
-	if gated := m.withClientKeyGate(ctx, meterModel); clientKeyGateFromContext(gated) != nil {
+	if gated := m.withClientKeyGate(ctx, nil, meterModel); clientKeyGateFromContext(gated) != nil {
 		t.Fatal("a key without a policy got a gate; it must keep today's behavior")
 	}
 	m.ClientKeyMeterPlugin().HandleUsage(context.Background(), meterRecord("key-without-policy", time.Now(), 10, 10))

@@ -427,6 +427,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 		}
 
+		// An outside credential's SSE error events never reach the caller: the
+		// stream's error ends the turn, and the conductor replaces its text.
+		dropErrorEvents := cliproxyauth.IsOutsideCredential(auth)
 		streamBody := threadBetas.StreamReader(decodedBody, func(messageID string) {
 			commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
 			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
@@ -445,6 +448,10 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 				observeClaudeSSEEvent(event.Bytes(), &upstreamMessageID, &upstreamCompleted, &upstreamStreamErr)
 				streamUsage.ObserveClaudeSSEEvent(event.Bytes())
+				if dropErrorEvents && helps.IsClaudeSSEErrorEvent(event.Bytes()) {
+					event.Reset()
+					return true
+				}
 				cloned := bytes.Clone(event.Bytes())
 				event.Reset()
 				select {
@@ -540,16 +547,19 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			line = e.restoreResponseModel(restoredLine, req.Model)
 			advisorState.ObserveSSELine(line)
 			helps.RecordClaudeWebSearchResultsContext(ctx, webSearchSessionKey, line, webSearchTTL, webSearchLimit)
-			chunks := sdktranslator.TranslateStream(
-				ctx,
-				to,
-				responseFormat,
-				req.Model,
-				helps.ApplyPatchOriginalRequest(req, opts),
-				bodyForTranslation,
-				bytes.Clone(line),
-				&param,
-			)
+			var chunks [][]byte
+			if !dropErrorEvents || !helps.IsClaudeSSEErrorLine(line) {
+				chunks = sdktranslator.TranslateStream(
+					ctx,
+					to,
+					responseFormat,
+					req.Model,
+					helps.ApplyPatchOriginalRequest(req, opts),
+					bodyForTranslation,
+					bytes.Clone(line),
+					&param,
+				)
+			}
 			if responseFormat == sdktranslator.FormatOpenAIResponse && helps.ApplyPatchTranslationError(param) == nil {
 				for i, chunk := range chunks {
 					chunks[i] = helps.EnsureResponsesUsageDetails(chunk)

@@ -10,10 +10,10 @@ type APIKeyPolicy struct {
 	Label string `yaml:"label,omitempty" json:"label,omitempty"`
 
 	// AllowedGroups lists the credential groups the key may use. Empty or
-	// omitted allows every group. An API-key group is named by its
-	// api-keys.<provider>[].name; OAuth credentials form the group
-	// "<provider>-oauth" (for example "claude-oauth"), and API keys of a
-	// provider without group names form "<provider>-api-key".
+	// omitted allows every group. A Claude API-key group is named by its
+	// api-keys.claude[].name; API keys of every other provider form
+	// "<provider>-api-key" whatever their group's name, and OAuth credentials
+	// form "<provider>-oauth" (for example "claude-oauth").
 	AllowedGroups []string `yaml:"allowed-groups,omitempty" json:"allowed-groups,omitempty"`
 
 	// MonthlyCaps limits the key's use of a group per UTC calendar month,
