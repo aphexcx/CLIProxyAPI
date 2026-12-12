@@ -179,7 +179,11 @@ stop
 say "== refused starts"
 refused "MANAGEMENT_PASSWORD in the environment" -e MANAGEMENT_PASSWORD=x
 refused "a store selector in the environment" -e PGSTORE_DSN=x
-printf 'MANAGEMENT_PASSWORD=x\n' > "$work/data/.env"
+# The entrypoint has handed the data dir to the image's user hub, so on a Linux
+# host with rootful Docker this shell's user may not write it: a container that
+# mounts the same dir writes the fixture, as root. A failed write is a FAIL
+# (the refused row then fails too), not the end of the run.
+check "the .env fixture written through a container" written "$(docker run --rm --user 0:0 -v "$work/data:/data" --entrypoint sh "$image" -c 'printf "MANAGEMENT_PASSWORD=x\n" > /data/.env && echo written')"
 refused "a .env on the volume"
 
 say "== $checks checks, $fails failed"
