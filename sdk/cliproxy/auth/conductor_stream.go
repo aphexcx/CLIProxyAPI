@@ -45,6 +45,7 @@ func newStreamBootstrapError(err error, headers http.Header) error {
 		return nil
 	}
 	upstreamAttempt := hasUpstreamExecutionAttempt(err)
+	overflow := isOverflowAttemptError(err)
 	provider := upstreamAttemptProviderFromError(err)
 	var marked *upstreamExecutionAttemptError
 	attemptID := uint64(0)
@@ -59,7 +60,7 @@ func newStreamBootstrapError(err error, headers http.Header) error {
 			existing.headers = cloneHTTPHeader(headers)
 		}
 		if upstreamAttempt {
-			return markUpstreamExecutionAttemptWithProviderAndID(existing, provider, attemptID)
+			return markOverflowIf(markUpstreamExecutionAttemptWithProviderAndID(existing, provider, attemptID), overflow)
 		}
 		return existing
 	}
@@ -69,9 +70,16 @@ func newStreamBootstrapError(err error, headers http.Header) error {
 		attemptID: attemptID,
 	}
 	if upstreamAttempt {
-		return markUpstreamExecutionAttemptWithProviderAndID(bootstrapErr, provider, attemptID)
+		return markOverflowIf(markUpstreamExecutionAttemptWithProviderAndID(bootstrapErr, provider, attemptID), overflow)
 	}
 	return bootstrapErr
+}
+
+func markOverflowIf(err error, overflow bool) error {
+	if overflow {
+		markUpstreamAttemptOverflow(err)
+	}
+	return err
 }
 
 func (e *streamBootstrapError) Error() string {
@@ -242,6 +250,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 			rewriter = NewStreamRewriter(StreamRewriteOptions{RewriteModel: aliasResult.OriginalAlias})
 		}
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
+			chunk.Err = normalizeAttemptError(auth, chunk.Err)
 			if chunk.Err != nil && !failed {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					if retryAfterFromError(chunk.Err) != nil {
@@ -776,6 +785,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		attemptCtx := startAttempt(execCtx)
 		startStream := time.Now()
 		streamResult, errStream := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+		errStream = normalizeAttemptError(auth, errStream)
 		syncActiveAuth()
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 		durationStream := time.Since(startStream)
@@ -804,6 +814,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					errStream = normalizeAttemptError(auth, errStream)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 					durationRetry := time.Since(startRetry)
@@ -886,6 +897,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		var preRefreshBootstrapErr error
 		var preRefreshBootstrapHeaders http.Header
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
+		bootstrapErr = normalizeAttemptError(auth, bootstrapErr)
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 		if bootstrapErr != nil {
 			abandonAttempt(streamResult)
@@ -910,6 +922,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					retryErr = normalizeAttemptError(auth, retryErr)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
@@ -926,6 +939,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					} else {
 						streamResult = retryStream
 						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
+						bootstrapErr = normalizeAttemptError(auth, bootstrapErr)
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 						if bootstrapErr != nil {
 							abandonAttempt(streamResult)

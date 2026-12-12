@@ -296,6 +296,45 @@ or `lifted`) and `all_models`, the `held` windows, `lifted`, and the `override`.
 The quota page shows it on the seat's card, with a Lift control (confirmed first)
 and End now while lifted.
 
+### Client-key policies
+
+`access.api-key-policies` holds optional rules per client key, keyed by the key
+itself: a `label`, the `allowed-groups` the key may use, and `monthly-caps` per
+group (`usd` the upstream reported, `tokens` per model, `model-tokens` per named
+model). A key without an entry keeps every group and has no cap. Because the
+policies are a map, one key's entry is added with
+`PATCH /config/access/api-key-policies` and removed with
+`DELETE /config/access/api-key-policies/<key>`, and neither touches another key.
+A group is an `api-keys.<provider>[].name`; OAuth credentials form
+`<provider>-oauth`.
+
+A group a key may not use is never a candidate for its requests. A group on
+which the key has reached a cap is left out until the UTC month turns; when no
+other group can serve, the key is answered `429` with
+`monthly cap reached; resets at <time>` and `Retry-After`. The hub keeps the
+use per key (by SHA-256, never in clear), group, model and UTC day in
+`<config>.client-key-usage` beside the configuration file, so a restart keeps
+the month. `GET /observability/usage/client-keys` returns:
+
+```json
+{
+  "month": "2026-12",
+  "resets_at": "2027-01-01T00:00:00Z",
+  "warn_share": 0.8,
+  "rows": [
+    {
+      "label": "machine-1", "key_id": "3f1c0e9a7b21", "group": "outside-a", "model": "claude-sonnet-4-5",
+      "requests": 12, "input_tokens": 4100, "output_tokens": 900, "cache_read_tokens": 0, "cache_write_tokens": 0,
+      "cost_usd": 0, "cost_reports": 0, "group_cost_usd": 0, "cap_tokens": 6000,
+      "share_used": 0.83, "warn": true, "cap_reached": false
+    }
+  ]
+}
+```
+
+The hub also logs one warning per key, group, limit and month when a key
+passes 80 percent of a cap.
+
 ## Operational endpoints
 
 All paths below are relative to `/v8/management`. Request and response bodies
@@ -314,6 +353,7 @@ retain the corresponding business operation's fields.
 | `/observability/logs/errors/<name>` | GET | Download an error-log file. |
 | `/observability/logs/requests/<id>` | GET | Get a request log. |
 | `/observability/usage/api-keys` | GET | Get API-key usage. |
+| `/observability/usage/client-keys` | GET | Get each client key's month-to-date use per credential group and model, its caps, the share used and the 80 percent `warn` mark (see Client-key policies). |
 | `/observability/claude-cache` | GET | Get today's and yesterday's Claude cache writes (five minutes, one hour) and reads per client, and whether `claude-header-defaults.one-hour-cache` is on. In memory; resets on restart. |
 | `/observability/usage/queue` | GET | Get queued usage events. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |

@@ -210,12 +210,14 @@ type Manager struct {
 	executorRevisions         map[string]uint64
 	selector                  Selector
 	claudeSeats               claudeSeatRouting
-	hook                      *hookChain
-	resultPolicy              atomic.Pointer[resultPolicyHolder]
-	mu                        sync.RWMutex
-	selectorMu                sync.Mutex
-	configCooldownMu          sync.Mutex
-	syncSchedulerMu           sync.Mutex
+	// clientKeys counts each client key's use per credential group for the usage read and monthly caps.
+	clientKeys       clientKeyMeter
+	hook             *hookChain
+	resultPolicy     atomic.Pointer[resultPolicyHolder]
+	mu               sync.RWMutex
+	selectorMu       sync.Mutex
+	configCooldownMu sync.Mutex
+	syncSchedulerMu  sync.Mutex
 	// executionSeq stamps upstream dispatches with a monotonic sequence used
 	// to reject cooldown clears from executions dispatched before the cooldown.
 	executionSeq       atomic.Uint64

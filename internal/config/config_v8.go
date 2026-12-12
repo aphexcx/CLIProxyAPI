@@ -79,7 +79,7 @@ func buildV8Paths() []configPath {
 		{"host", "server.host"}, {"port", "server.port"}, {"max-request-body-bytes", "server.max-request-body-bytes"}, {"trusted-proxies", "server.trusted-proxies"},
 		{"github-token", "server.github-token"},
 		{"tls", "server.tls"}, {"shutdown-timeout", "server.shutdown-timeout"}, {"commercial-mode", "server.commercial-mode"}, {"discovery", "server.discovery"}, {"kv-store", "server.kv-store"},
-		{"remote-management", "management"}, {"api-keys", "access.api-keys"},
+		{"remote-management", "management"}, {"api-keys", "access.api-keys"}, {"api-key-policies", "access.api-key-policies"},
 		{"credential-concurrency", "credentials.concurrency"}, {"credential-in-flight", "credentials.in-flight"},
 		{"force-model-prefix", "routing.force-model-prefix"},
 		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
@@ -116,6 +116,7 @@ func buildV8Paths() []configPath {
 		{"debug", "observability.logs.debug"}, {"logging-to-file", "observability.logs.logging-to-file"},
 		{"logs-max-total-size-mb", "observability.logs.logs-max-total-size-mb"}, {"request-log", "observability.logs.request-log"},
 		{"error-logs-max-files", "observability.logs.error-logs-max-files"},
+		{"disable-error-logs", "observability.logs.disable-error-logs"},
 		{"usage-statistics-enabled", "observability.usage.usage-statistics-enabled"},
 		{"redis-usage-queue-retention-seconds", "observability.usage.redis-usage-queue-retention-seconds"}, {"pprof", "observability.pprof"},
 	}
@@ -398,7 +399,15 @@ var sharedKeyFields = map[string]bool{
 	// connection-pool follows proxy-url: a group-level default that each key may
 	// override, so an operator can pool one provider without touching the others.
 	"connection-pool": true,
+	// The upstream timeouts and the overflow and outside marks belong to the
+	// group: every key of an endpoint shares them.
+	"first-byte-timeout-seconds": true, "silence-timeout-seconds": true,
+	"overflow": true, "outside": true,
 }
+
+// groupNamedKeyFamilies carry their v8 group's name onto each expanded key as
+// "group", so a credential knows the group it was configured in.
+var groupNamedKeyFamilies = map[string]bool{"claude": true}
 
 func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 	if groups.Kind != yaml.SequenceNode {
@@ -468,6 +477,16 @@ func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 				}
 				setYAMLPath(item, field, key.Content[i+1])
 			}
+			if groupNamedKeyFamilies[provider] {
+				name := ""
+				if nameNode := yamlPath(group, "name"); nameNode != nil && nameNode.Kind == yaml.ScalarNode {
+					name = strings.TrimSpace(nameNode.Value)
+				}
+				if name == "" {
+					name = fmt.Sprintf("%s-%d", provider, index+1)
+				}
+				setYAMLPath(item, "group", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
+			}
 			out.Content = append(out.Content, item)
 		}
 	}
@@ -505,8 +524,13 @@ func groupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 			deleteYAMLPath(group, "api-key-entries")
 		} else {
 			group = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			setYAMLPath(group, "name", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: fmt.Sprintf("%s-%d", provider, index+1)})
+			name := fmt.Sprintf("%s-%d", provider, index+1)
+			if named := yamlPath(entry, "group"); named != nil && named.Kind == yaml.ScalarNode && strings.TrimSpace(named.Value) != "" {
+				name = strings.TrimSpace(named.Value)
+			}
+			setYAMLPath(group, "name", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
 			key := deepCopyNode(entry)
+			deleteYAMLPath(key, "group")
 			for i := 0; i < len(entry.Content); i += 2 {
 				field := entry.Content[i].Value
 				if field == "base-url" || sharedKeyFields[field] {

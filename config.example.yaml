@@ -142,6 +142,25 @@ access:
     - "your-api-key-1"
     - "your-api-key-2"
     - "your-api-key-3"
+  # Optional rules per client key, keyed by the key itself. A key without an
+  # entry keeps today's behavior: every credential group, no cap. Being a map,
+  # one key's entry is added (PATCH) or removed (DELETE) without touching another's.
+  # A credential group is an api-keys.<provider>[].name; OAuth credentials form
+  # "<provider>-oauth" (for example "claude-oauth").
+  # api-key-policies:
+  #   "your-api-key-1":
+  #     label: "machine-1"                # names the key in usage reads and logs
+  #     allowed-groups: ["outside-a", "claude-oauth"] # omitted or empty: every group
+  #     monthly-caps:                     # per UTC calendar month, per group
+  #       outside-a:
+  #         usd: 100                      # cost the upstream itself reports; the hub holds no prices
+  #         tokens: 5000000               # per model: input, output, cache-read and cache-write tokens
+  #         model-tokens:                 # a model's own token cap in place of tokens
+  #           claude-haiku-4-5: 20000000
+  # At a cap, the key is answered 429 "monthly cap reached; resets at <time>"
+  # with Retry-After when no other group it may use can serve. Usage is kept
+  # beside this file (<config>.client-key-usage) and read through
+  # GET /v8/management/observability/usage/client-keys.
 
 # Optional credential concurrency and observation contracts.
 
@@ -891,6 +910,10 @@ upstream:
 #           match:
 #             - "prompt is too long"
 #           action: "stop"
+#       first-byte-timeout-seconds: 0 # optional: fail an attempt (as a 504, so the request moves on) that sends no first byte in this many seconds; 0 = no bound
+#       silence-timeout-seconds: 0 # optional: fail an answer that goes this many seconds without a byte once begun; 0 = no bound
+#       overflow: false # optional: use this group only when no other credential can serve; Claude routing moves a held conversation back at its next request
+#       outside: false # optional: an endpoint run by someone else; its failures reach callers as a fixed body with its status, never its address or text
 #       base-url: "https://www.example.com" # use the custom claude API endpoint
 #       headers:
 #         X-Custom-Header: "custom-value"
@@ -1418,6 +1441,10 @@ observability:
     # Maximum number of error log files retained when request logging is disabled.
     # When exceeded, the oldest error log files are deleted. Default is 10. Set to 0 to disable cleanup.
     error-logs-max-files: 10
+
+    # When true, no error log file is written for a failed request while request-log is off.
+    # Those files hold the request's prompt and headers and each upstream's address.
+    disable-error-logs: false
 
     # Record proxy request/response logs. Management requests are excluded.
     request-log: false

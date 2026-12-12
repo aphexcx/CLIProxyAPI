@@ -497,6 +497,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		if clientOut != nil && handshakeTimeout > 0 {
 			clientOut.Transport = &tlsHandshakeTimeoutRoundTripper{base: clientOut.Transport, timeout: handshakeTimeout}
 		}
+		clientOut = withCredentialTimeouts(clientOut, auth)
 	}()
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
 

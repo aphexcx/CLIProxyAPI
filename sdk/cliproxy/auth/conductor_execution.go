@@ -90,6 +90,9 @@ type upstreamExecutionAttemptError struct {
 	// attemptID identifies the physical upstream attempt this error was
 	// raised for; it is preserved when bookkeeping wrappers are rebuilt.
 	attemptID uint64
+	// overflow is set when the attempt ran on an overflow credential, whose
+	// failure never replaces another credential's error.
+	overflow bool
 }
 
 func (e *upstreamExecutionAttemptError) Error() string {
@@ -161,7 +164,43 @@ func markUpstreamExecutionAttemptFromContext(ctx context.Context, err error) err
 	if err == nil || !cliproxyexecutor.UpstreamAttempted(ctx) {
 		return err
 	}
-	return markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
+	marked := markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
+	if upstreamAttemptOverflowFromContext(ctx) {
+		markUpstreamAttemptOverflow(marked)
+	}
+	return marked
+}
+
+type upstreamAttemptOverflowContextKey struct{}
+
+// withUpstreamAttemptOverflow records on an attempt's context whether its
+// credential is an overflow credential.
+func withUpstreamAttemptOverflow(ctx context.Context, auth *Auth) context.Context {
+	if ctx == nil || !IsOverflowCredential(auth) {
+		return ctx
+	}
+	return context.WithValue(ctx, upstreamAttemptOverflowContextKey{}, true)
+}
+
+func upstreamAttemptOverflowFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	overflow, _ := ctx.Value(upstreamAttemptOverflowContextKey{}).(bool)
+	return overflow
+}
+
+func markUpstreamAttemptOverflow(err error) {
+	var marked *upstreamExecutionAttemptError
+	if errors.As(err, &marked) && marked != nil {
+		marked.overflow = true
+	}
+}
+
+// isOverflowAttemptError reports whether err failed an attempt on an overflow credential.
+func isOverflowAttemptError(err error) bool {
+	var marked *upstreamExecutionAttemptError
+	return errors.As(err, &marked) && marked != nil && marked.overflow
 }
 
 func upstreamAttemptProviderFromError(err error) string {
@@ -330,13 +369,11 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	}
 }
 
-// Execute performs a non-streaming execution using the configured selector and executor.
-// It supports multiple providers for the same model and round-robins the starting provider per model.
 func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), "openai-image")
 }
 
-func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+func (m *Manager) executeUngated(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -518,7 +555,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 }
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
-func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+func (m *Manager) executeCountUngated(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -593,9 +630,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 }
 
-// ExecuteStream performs a streaming execution using the configured selector and executor.
+// executeStreamUngated performs a streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
-func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+func (m *Manager) executeStreamUngated(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
 	scope := m.beginInFlight("")
 	defer func() {
 		if scope != nil {
@@ -918,6 +955,11 @@ func keepPreferredCandidateError(current, next error) error {
 	if next == nil {
 		return current
 	}
+	// When an overflow credential fails after another credential failed, the
+	// other credential's error is the one the caller needs (its reset time).
+	if current != nil && isOverflowAttemptError(next) && !isOverflowAttemptError(current) {
+		return current
+	}
 	if isCredentialTerminatedError(current) && !isCredentialTerminatedError(next) && !hasUpstreamExecutionAttempt(next) {
 		return current
 	}
@@ -1122,6 +1164,9 @@ func syncPreferredUpstreamError(upstreamErr *error, errExec error) {
 	if upstreamErr == nil || errExec == nil || !hasUpstreamExecutionAttempt(errExec) {
 		return
 	}
+	if *upstreamErr != nil && isOverflowAttemptError(errExec) && !isOverflowAttemptError(*upstreamErr) {
+		return
+	}
 	// A stream bootstrap wrapper built from an earlier attempt already
 	// carries the response headers needed to hand that failure back as an
 	// error stream; keep that earlier failure preferred. Only a hint
@@ -1291,6 +1336,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
 		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = withUpstreamAttemptOverflow(execCtx, auth)
 		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
@@ -1413,6 +1459,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			startExec := time.Now()
 			var preRefreshExecErr error
 			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
+			errExec = normalizeAttemptError(auth, errExec)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			durationExec := time.Since(startExec)
@@ -1433,6 +1480,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					errExec = normalizeAttemptError(auth, errExec)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					durationRetry := time.Since(startRetry)
@@ -1595,6 +1643,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
 		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = withUpstreamAttemptOverflow(execCtx, auth)
 		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
@@ -1716,6 +1765,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			startExec := time.Now()
 			var preRefreshExecErr error
 			resp, errExec := executor.CountTokens(execCtx, auth, execReq, execOpts)
+			errExec = normalizeAttemptError(auth, errExec)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			durationExec := time.Since(startExec)
@@ -1736,6 +1786,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+					errExec = normalizeAttemptError(auth, errExec)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					durationRetry := time.Since(startRetry)
@@ -2025,6 +2076,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = withUpstreamAttemptOverflow(execCtx, auth)
 		execCtx = m.withAntigravityModelState(execCtx, auth)
 		// Enrich before auth preparation so prepare-stage usage records observe the client request.
 		if homeMode {
