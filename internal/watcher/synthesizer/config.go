@@ -244,6 +244,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 		if hash := diff.ComputeClaudeModelsHash(ck.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
+		addClaudeGroupAttrs(ck, i, attrs)
 		addConfigHeadersToAttrs(ck.Headers, attrs)
 		a := &coreauth.Auth{
 			ID:         id,
@@ -558,4 +559,27 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		out = append(out, a)
 	}
 	return out
+}
+
+// addClaudeGroupAttrs carries a Claude API-key entry's group settings onto its
+// credential, so routing reads them without a config lookup per request. A
+// legacy entry without a group is named as the v8 migration would name it.
+func addClaudeGroupAttrs(ck config.ClaudeKey, index int, attrs map[string]string) {
+	group := strings.TrimSpace(ck.Group)
+	if group == "" {
+		group = fmt.Sprintf("claude-%d", index+1)
+	}
+	attrs[coreauth.CredentialGroupAttribute] = group
+	if ck.FirstByteTimeoutSeconds > 0 {
+		attrs[coreauth.FirstByteTimeoutAttribute] = strconv.Itoa(ck.FirstByteTimeoutSeconds)
+	}
+	if ck.SilenceTimeoutSeconds > 0 {
+		attrs[coreauth.SilenceTimeoutAttribute] = strconv.Itoa(ck.SilenceTimeoutSeconds)
+	}
+	if ck.Overflow {
+		attrs[coreauth.OverflowAttribute] = "true"
+	}
+	if ck.Outside {
+		attrs[coreauth.OutsideAttribute] = "true"
+	}
 }

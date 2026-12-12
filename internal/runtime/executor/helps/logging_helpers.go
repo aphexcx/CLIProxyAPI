@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -1081,6 +1082,16 @@ func formatAuthInfo(info UpstreamRequestLog) string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// SummarizeErrorBodyFor summarizes an upstream error body for a log line, and
+// withholds it whole when the credential's group is marked outside: an
+// outside endpoint's text never reaches the hub's logs.
+func SummarizeErrorBodyFor(auth *cliproxyauth.Auth, contentType string, body []byte) string {
+	if cliproxyauth.IsOutsideCredential(auth) {
+		return "(withheld: outside upstream)"
+	}
+	return SummarizeErrorBody(contentType, body)
 }
 
 func SummarizeErrorBody(contentType string, body []byte) string {

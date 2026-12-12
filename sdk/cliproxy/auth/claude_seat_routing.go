@@ -195,6 +195,11 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 	var selected *Auth
 	reason := "new_client"
 	auths, reserveFallback, previousReserved := s.preferSeatsOutsideFableReserve(ctx, auths, model, previous.authID, opts, now)
+	// An overflow credential serves only when no other credential can. This
+	// follows the Fable reserve, so the reserve still decides which seats may
+	// serve; it then rules the warm binding, the scarce-model preference, a
+	// child's parent and the cold pick alike.
+	preferred := withoutOverflowCredentials(auths)
 	if hadBinding {
 		if now.Before(previous.expiresAt) {
 			for _, auth := range auths {
@@ -204,7 +209,12 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 				}
 			}
 			reason = "cache_warm"
-			if selected == nil {
+			if selected != nil && !slices.Contains(preferred, selected) {
+				// A conversation held on an overflow credential returns to a ready
+				// credential at its next request: one cache write.
+				selected = nil
+				reason = "overflow_yield"
+			} else if selected == nil {
 				if previousReserved {
 					reason = "fable_reserve"
 				} else {
@@ -217,7 +227,7 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 	}
 	var candidates []*Auth
 	if selected == nil {
-		candidates = s.preferScarceModelUnavailable(ctx, auths, model, opts, now)
+		candidates = s.preferScarceModelUnavailable(ctx, preferred, model, opts, now)
 	}
 	if !hadBinding && parentID != "" {
 		if parent, ok := routing.bindings[claudeClientKey(parentID, opts)]; ok && now.Before(parent.expiresAt) {
@@ -230,6 +240,8 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 				if slices.Contains(candidates, auth) {
 					selected = auth
 					reason = "parent_affinity"
+				} else if !slices.Contains(preferred, auth) {
+					reason = "overflow_yield"
 				} else {
 					reason = "parent_scarce_model"
 				}
@@ -370,6 +382,27 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 		"auth_index": index, "request_count": routing.counts[countKey], "reason": reason, "placement": placement,
 		"scarce_model_limited": limited}).Info("claude routing: request")
 	return selected, nil
+}
+
+// withoutOverflowCredentials drops overflow credentials from a ready pool that
+// holds another credential. A pool of overflow credentials only is kept whole.
+func withoutOverflowCredentials(auths []*Auth) []*Auth {
+	overflow := 0
+	for _, auth := range auths {
+		if IsOverflowCredential(auth) {
+			overflow++
+		}
+	}
+	if overflow == 0 || overflow == len(auths) {
+		return auths
+	}
+	kept := make([]*Auth, 0, len(auths)-overflow)
+	for _, auth := range auths {
+		if !IsOverflowCredential(auth) {
+			kept = append(kept, auth)
+		}
+	}
+	return kept
 }
 
 // Apply the reserve to the ready pool before warm/parent affinity and quota

@@ -852,6 +852,35 @@ type ClaudeKey struct {
 	// ExperimentalCCHSigning is retained for configuration compatibility.
 	// CCH signing is automatic for Claude OAuth and supported direct upstreams.
 	ExperimentalCCHSigning bool `yaml:"experimental-cch-signing,omitempty" json:"experimental-cch-signing,omitempty"`
+
+	// Group names the API-key group this entry belongs to. The v8 layout sets
+	// it from the group's name; client-key policies, caps and the usage meter
+	// refer to credentials by it. Empty in a legacy entry means "claude-<n>".
+	Group string `yaml:"group,omitempty" json:"group,omitempty"`
+
+	// FirstByteTimeoutSeconds ends an upstream attempt that has sent no byte of
+	// its answer this many seconds after the request went out. 0 keeps today's
+	// behavior: no bound. On a non-streaming request the first byte usually
+	// comes with the whole answer, so the bound covers the whole call.
+	FirstByteTimeoutSeconds int `yaml:"first-byte-timeout-seconds,omitempty" json:"first-byte-timeout-seconds,omitempty"`
+
+	// SilenceTimeoutSeconds ends an upstream answer that goes this many seconds
+	// without a byte once it has begun. 0 keeps today's behavior: no bound.
+	// Either timeout fails the attempt like an upstream 504, so the request
+	// moves to the next credential and this one cools down.
+	SilenceTimeoutSeconds int `yaml:"silence-timeout-seconds,omitempty" json:"silence-timeout-seconds,omitempty"`
+
+	// Overflow marks a group used only when no other credential can serve:
+	// Claude routing keeps it out of the scarce-model preference, and a
+	// conversation held on it moves to a ready credential at its next request.
+	// When it fails after another credential failed, that other error is
+	// returned. False keeps today's behavior.
+	Overflow bool `yaml:"overflow,omitempty" json:"overflow,omitempty"`
+
+	// Outside marks an endpoint run by someone else: its failures reach callers
+	// as a fixed body with its status, never its address, headers or text.
+	// False keeps today's behavior.
+	Outside bool `yaml:"outside,omitempty" json:"outside,omitempty"`
 }
 
 func (k ClaudeKey) GetAPIKey() string { return k.APIKey }
