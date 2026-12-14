@@ -107,6 +107,12 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		redisqueue.SetRetentionSeconds(cfg.RedisUsageQueueRetentionSeconds)
 	}
 
+	if s.requestLogger != nil && (oldCfg == nil || oldCfg.DisableErrorLogs != cfg.DisableErrorLogs) {
+		if setter, ok := s.requestLogger.(interface{ SetErrorLogsDisabled(bool) }); ok {
+			setter.SetErrorLogsDisabled(cfg.DisableErrorLogs)
+		}
+	}
+
 	if s.requestLogger != nil && (oldCfg == nil || oldCfg.ErrorLogsMaxFiles != cfg.ErrorLogsMaxFiles) {
 		if setter, ok := s.requestLogger.(interface{ SetErrorLogsMaxFiles(int) }); ok {
 			setter.SetErrorLogsMaxFiles(cfg.ErrorLogsMaxFiles)

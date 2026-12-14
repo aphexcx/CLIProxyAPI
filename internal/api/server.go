@@ -212,6 +212,9 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 			requestLogger = optionState.requestLoggerFactory(cfg, configFilePath)
 		}
 		if requestLogger != nil {
+			if setter, ok := requestLogger.(interface{ SetErrorLogsDisabled(bool) }); ok {
+				setter.SetErrorLogsDisabled(cfg.DisableErrorLogs)
+			}
 			engine.Use(middleware.RequestLoggingMiddleware(requestLogger))
 			if setter, ok := requestLogger.(interface{ SetEnabled(bool) }); ok {
 				toggle = setter.SetEnabled

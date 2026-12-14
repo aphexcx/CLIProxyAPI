@@ -93,6 +93,12 @@ type Config struct {
 	// When exceeded, the oldest error log files are deleted. Default is 10. Set to 0 to disable cleanup.
 	ErrorLogsMaxFiles int `yaml:"error-logs-max-files" json:"error-logs-max-files"`
 
+	// DisableErrorLogs stops the error log files written for failed requests
+	// while request logging is off. Those files hold the request's prompt and
+	// headers and each upstream's address; when true none is written and no
+	// request body is spooled for them. Default false keeps today's behavior.
+	DisableErrorLogs bool `yaml:"disable-error-logs,omitempty" json:"disable-error-logs,omitempty"`
+
 	// UsageStatisticsEnabled toggles in-memory usage aggregation; when false, usage data is discarded.
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 

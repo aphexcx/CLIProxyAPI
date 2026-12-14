@@ -341,6 +341,21 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if oldExcluded.hash != newExcluded.hash {
 				changes = append(changes, fmt.Sprintf("claude[%d].excluded-models: updated (%d -> %d entries)", i, oldExcluded.count, newExcluded.count))
 			}
+			if strings.TrimSpace(o.Group) != strings.TrimSpace(n.Group) {
+				changes = append(changes, fmt.Sprintf("claude[%d].group: %s -> %s", i, strings.TrimSpace(o.Group), strings.TrimSpace(n.Group)))
+			}
+			if o.FirstByteTimeoutSeconds != n.FirstByteTimeoutSeconds {
+				changes = append(changes, fmt.Sprintf("claude[%d].first-byte-timeout-seconds: %d -> %d", i, o.FirstByteTimeoutSeconds, n.FirstByteTimeoutSeconds))
+			}
+			if o.SilenceTimeoutSeconds != n.SilenceTimeoutSeconds {
+				changes = append(changes, fmt.Sprintf("claude[%d].silence-timeout-seconds: %d -> %d", i, o.SilenceTimeoutSeconds, n.SilenceTimeoutSeconds))
+			}
+			if o.Overflow != n.Overflow {
+				changes = append(changes, fmt.Sprintf("claude[%d].overflow: %t -> %t", i, o.Overflow, n.Overflow))
+			}
+			if o.Outside != n.Outside {
+				changes = append(changes, fmt.Sprintf("claude[%d].outside: %t -> %t", i, o.Outside, n.Outside))
+			}
 			if o.RebuildMidSystemMessage != n.RebuildMidSystemMessage {
 				changes = append(changes, fmt.Sprintf("claude[%d].rebuild-mid-system-message: %t -> %t", i, o.RebuildMidSystemMessage, n.RebuildMidSystemMessage))
 			}

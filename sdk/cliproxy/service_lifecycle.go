@@ -100,6 +100,10 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		// After the seats are known, so a hold on a gone or disabled seat is dropped.
 		s.coreManager.StartClaudeSeatHolds(ctx, claudeSeatHoldFilePath(s.configPath))
+		// Each client key's use per credential group, kept beside the config so
+		// a restart keeps the month that monthly caps are checked against.
+		s.coreManager.StartClientKeyMeter(ctx, clientKeyMeterFilePath(s.configPath))
+		usage.RegisterNamedPlugin("client-key-meter", s.coreManager.ClientKeyMeterPlugin())
 		s.registerAvailableExecutors(ctx, executorRegistrationOptions{
 			includeBaseline: true,
 			auths:           s.coreManager.List(),
@@ -393,6 +397,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		if s.coreManager != nil {
 			// After the server stops, so the holds of its last requests are written.
 			s.coreManager.StopClaudeSeatHolds()
+			s.coreManager.StopClientKeyMeter()
 		}
 
 		if s.pluginHost != nil {
@@ -430,6 +435,14 @@ func (s *Service) Shutdown(ctx context.Context) error {
 // file, one per config, so two hubs on one machine keep their own. Its name
 // does not end in ".json", so the auth watcher never takes it for a credential
 // even where the auth directory holds the config. "" without a config path.
+func clientKeyMeterFilePath(configPath string) string {
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" {
+		return ""
+	}
+	return configPath + ".client-key-usage"
+}
+
 func claudeSeatHoldFilePath(configPath string) string {
 	configPath = strings.TrimSpace(configPath)
 	if configPath == "" {

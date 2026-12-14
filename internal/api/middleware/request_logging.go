@@ -52,6 +52,11 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		}
 
 		loggerEnabled := logger.IsEnabled()
+		if !loggerEnabled && errorLogsDisabled(logger) {
+			// Neither request logs nor error logs: capture nothing, spool nothing.
+			c.Next()
+			return
+		}
 		hasMatchedRoute := c.FullPath() != ""
 		captureBody := hasMatchedRoute && shouldCaptureRequestBody(loggerEnabled, c.Request)
 
@@ -568,4 +573,14 @@ func shouldLogRequest(path string) bool {
 	}
 
 	return true
+}
+
+// errorLogsDisabled reports whether the logger has error log files turned off.
+func errorLogsDisabled(logger logging.RequestLogger) bool {
+	switch typed := logger.(type) {
+	case interface{ ErrorLogsDisabled() bool }:
+		return typed.ErrorLogsDisabled()
+	default:
+		return false
+	}
 }

@@ -6,6 +6,7 @@ package logging
 import (
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -157,6 +158,10 @@ type FileRequestLogger struct {
 	// errorLogsMaxFiles limits the number of error log files retained.
 	errorLogsMaxFiles int
 
+	// errorLogsDisabled stops the error log files written for failed requests
+	// while request logging is off.
+	errorLogsDisabled atomic.Bool
+
 	homeEnabled bool
 }
 
@@ -207,6 +212,17 @@ func (l *FileRequestLogger) SetEnabled(enabled bool) {
 // SetErrorLogsMaxFiles updates the maximum number of error log files to retain.
 func (l *FileRequestLogger) SetErrorLogsMaxFiles(maxFiles int) {
 	l.errorLogsMaxFiles = maxFiles
+}
+
+// SetErrorLogsDisabled turns off (or back on) the error log files written for
+// failed requests while request logging is off.
+func (l *FileRequestLogger) SetErrorLogsDisabled(disabled bool) {
+	l.errorLogsDisabled.Store(disabled)
+}
+
+// ErrorLogsDisabled reports whether error log files are turned off.
+func (l *FileRequestLogger) ErrorLogsDisabled() bool {
+	return l.errorLogsDisabled.Load()
 }
 
 // NewFileBodySource creates a temp-backed source under the request log directory.

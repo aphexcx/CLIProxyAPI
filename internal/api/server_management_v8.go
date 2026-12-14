@@ -41,6 +41,8 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/observability/logs/errors/:name", s.mgmt.DownloadRequestErrorLog)
 	v8.GET("/observability/logs/requests/:id", s.mgmt.GetRequestLogByID)
 	v8.GET("/observability/usage/api-keys", s.mgmt.GetAPIKeyUsage)
+	// Month-to-date use per client key and credential group, against the key's monthly caps.
+	v8.GET("/observability/usage/client-keys", s.mgmt.GetClientKeyUsage)
 	v8.GET("/observability/claude-cache", s.mgmt.GetClaudeCacheMeter)
 	v8.GET("/observability/usage/queue", s.mgmt.GetUsageQueue)
 	v8.GET("/observability/requests/in-flight", s.mgmt.GetInFlightRequests)
