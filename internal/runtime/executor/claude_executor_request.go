@@ -247,6 +247,9 @@ func claudeCodeBetas(body []byte, requested map[string]bool, oauthToken, bodyOnl
 		betas = append(betas, claudeCodeBeta)
 	}
 	if !claudeUsesLegacySystemReminder(body) {
+		if requested[claudeMidConvSystemBeta] {
+			betas = append(betas, claudeMidConvSystemBeta)
+		}
 		if claudeIncludePerTurnControl(body, requested) && (!bodyOnly || hasMessageField("output_config.effort")) {
 			betas = append(betas, claudePerTurnControlBeta)
 		}
