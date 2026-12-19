@@ -674,8 +674,8 @@ upstream:
     disable-cloaking-model-list: false
 
     # Anthropic-Beta is assembled per request rather than sent as a fixed list, matching
-    # Claude Code 2.1.321: context-1m sits right after claude-code; the now generally
-    # available mid-conversation-system header is omitted. Thinking-token-count follows
+    # Claude Code 2.1.351: context-1m sits right after claude-code; mid-conversation-system
+    # is sent only when the caller requests it. Thinking-token-count follows
     # per-turn/tool-change/advisor betas; advanced-tool-use is added only when
     # the request uses tool search (deferred tools) or another advanced tool-use feature,
     # afk-mode sits between fast-mode and extended-cache-ttl, and server-side-fallback / fallback-credit /
@@ -684,7 +684,7 @@ upstream:
     # anything else is dropped so the outgoing set stays one a real client could produce.
     # Other Anthropic-compatible upstreams still forward caller betas verbatim.
     #
-    # Shared Claude CLI fingerprint defaults, measured from 2.1.321 on 2026-11-09.
+    # Shared Claude CLI fingerprint defaults, measured from Claude Code 2.1.351.
     # The cloak uses interactive cli identity; a non-interactive -p capture uses sdk-cli.
     # Update only after measuring a new Claude Code release.
     # Unconfirmed clients use this CLI baseline. Verified native Claude Code CLI, sdk-cli,

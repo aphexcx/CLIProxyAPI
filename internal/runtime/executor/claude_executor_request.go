@@ -145,9 +145,8 @@ func isManagedClaudeBeta(beta string) bool {
 // moves thinking-token-count behind advisor-tool, sends effort ahead of
 // dangerous-tool-use, and adds message-threads for bodies carrying thread. The
 // interactive cli profile retains redact-thinking and first-party
-// prompt-caching-scope, unlike the sdk-cli loopback capture. A caller that still
-// names the generally available mid-conversation-system beta does not get it
-// back: the measured 2.1.321 profile never sends it.
+// prompt-caching-scope, unlike the sdk-cli loopback capture. A caller that
+// requests the mid-conversation-system beta gets it (the 2.1.351 rule).
 // Feature-gated betas are emitted only for the model capability or body shape
 // that actually sends them, in the same relative order:
 //
