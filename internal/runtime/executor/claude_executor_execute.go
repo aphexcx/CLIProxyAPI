@@ -280,8 +280,13 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 		stabilizedProfile = &resolvedProfile
 		stabilizedProfile.UserAgent = helps.ClaudeUserAgentWithEntrypoint(stabilizedProfile.UserAgent, claudeCodeDetection.Entrypoint)
-		if errRewrite := rewriteClaudeBillingHeaderIdentityDoc(doc, *stabilizedProfile, cchSigning); errRewrite != nil {
-			return resp, errRewrite
+		// A verified newer client keeps its own billing identity, as it keeps its
+		// own User-Agent (passthrough-newer-client); the profile still pins the
+		// seat's platform headers.
+		if claudeCodeDetection.PassthroughVersion == "" {
+			if errRewrite := rewriteClaudeBillingHeaderIdentityDoc(doc, *stabilizedProfile, cchSigning); errRewrite != nil {
+				return resp, errRewrite
+			}
 		}
 	}
 	cchBilling := ""
