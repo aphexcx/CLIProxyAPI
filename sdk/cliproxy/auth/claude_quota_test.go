@@ -1079,7 +1079,8 @@ func TestClaudeQuotaDelayedRestoreRejectsClearedGuardUnderLiveUpstreamCooldown(t
 							}
 							tiedAt := now.Add(2 * time.Second)
 							if credentialScope {
-								// Sibling propagation preserves the clear's state timestamp.
+								// Sibling propagation preserves the clear's time; a manual reset
+								// records it in QuotaResetAt (quota-only reset).
 								tiedAt = now.Add(time.Second)
 							}
 							for i := range records {
@@ -1132,7 +1133,7 @@ func TestClaudeQuotaDelayedRestoreRejectsClearedGuardUnderLiveUpstreamCooldown(t
 							}
 							m.MarkResult(context.Background(), Result{AuthID: a, Provider: "claude", Model: model, RetryAfter: &delay, CredentialScope: credentialScope, Error: &Error{HTTPStatus: 429}})
 							auth, _ = m.GetByID(a)
-							if state := auth.ModelStates[quotaFable]; state == nil || !state.UpdatedAt.Equal(tiedAt) || !state.NextRetryAfter.Equal(liveDeadline) {
+							if state := auth.ModelStates[quotaFable]; state == nil || !laterTime(state.UpdatedAt, state.QuotaResetAt).Equal(tiedAt) || !state.NextRetryAfter.Equal(liveDeadline) {
 								t.Fatalf("fixture did not establish the live upstream state: %+v", state)
 							}
 							close(delayed.release)

@@ -88,6 +88,14 @@ func onlyClaudeProviders(providers []string) bool {
 	return true
 }
 
+// claudeRouterYieldsToPlugin reports whether a plugin owns session placement:
+// an active plugin scheduler, a session-binding advisor or a session-binding
+// restorer. The Claude seat router then leaves placement and the session
+// lookup to the plugin, as it already does for an active scheduler.
+func claudeRouterYieldsToPlugin(scheduler PluginScheduler) bool {
+	return isPluginSchedulerActive(scheduler) || snapshotSessionBindingAdvisor(scheduler) != nil || snapshotSessionBindingRestorer(scheduler) != nil
+}
+
 func (m *Manager) claudeSelector(selector Selector, providers []string, tried map[string]struct{}) Selector {
 	if !onlyClaudeProviders(providers) {
 		return selector
@@ -271,12 +279,17 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 	if lcp {
 		// Reuse the configured matcher's identity/tree bookkeeping after the seat
 		// decision. A single forced candidate prevents it from changing placement.
-		identitySelector := *s.affinity
-		identitySelector.fallback = &FillFirstSelector{}
-		identitySelector.rebindOnNever = false
-		identitySelector.rebindOnQuotaOnly = false
+		identitySelector := &SessionAffinitySelector{
+			fallback:         &FillFirstSelector{},
+			cache:            s.affinity.cache,
+			matcher:          s.affinity.matcher,
+			subagentAffinity: s.affinity.subagentAffinity,
+		}
+		identitySelector.rebindOnNeverModels.Store(s.affinity.rebindOnNeverModels.Load())
+		identitySelector.inheritHostStartedAt(s.affinity.hostStartedAt())
 		var reservation *weightedReservation
-		_, _, _ = identitySelector.pickLCP(ctx, "claude", model, opts, []*Auth{selected}, selectorLogEntry(ctx), &reservation)
+		forced := []*Auth{selected}
+		_, _, _ = identitySelector.pickLCP(ctx, "claude", model, opts, forced, selectorLogEntry(ctx), &reservation, isAntigravityPromptCacheKeepalive("claude", forced, opts), opts.Metadata != nil)
 		reservation.finish(false)
 		if matched := sessionMetadataString(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); matched != "" {
 			identity = cliproxysession.BoundSessionIdentity(matched)

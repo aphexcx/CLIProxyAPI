@@ -43,6 +43,21 @@ func TestBankedResetRelabeledKimiInference(t *testing.T) {
 	}
 }
 
+// trustedEndpointTransport stands in for a provider that never follows a
+// credential's base_url. It fails the test if a request reaches the crafted
+// host or a reset path, and otherwise stops the send.
+type trustedEndpointTransport struct {
+	t       *testing.T
+	crafted string
+}
+
+func (r trustedEndpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Hostname() == r.crafted || strings.Contains(req.URL.Path, "reset_rate_limits") {
+		r.t.Fatalf("request followed the crafted base_url: %s", req.URL.Redacted())
+	}
+	return nil, errors.New("trusted endpoint fixture stop")
+}
+
 func TestBankedResetEveryProviderSend(t *testing.T) {
 	cfg := &config.Config{}
 	providers := []coreauth.ProviderExecutor{
@@ -67,13 +82,27 @@ func TestBankedResetEveryProviderSend(t *testing.T) {
 				t.Fatalf("expected denial, got %v", err)
 			}
 			// Exercise each provider's own base-URL request construction too.
-			_, err = provider.Execute(ctx, auth, exec.Request{Model: "fixture-model", Payload: []byte(`{"model":"fixture-model","messages":[{"role":"user","content":"fixture"}],"max_tokens":8,"program":"cedar_ember","grant_id":"fixture"}`)}, exec.Options{SourceFormat: translator.FormatOpenAI})
-			if !errors.Is(err, httptransport.ErrResetRateLimitsDenied) {
+			// Upstream sends Antigravity only to trusted Google endpoints
+			// (antigravityTrustedModelEndpoints), so the crafted base_url is never
+			// followed there; that request must not reach it at all.
+			inferCtx, followsBaseURL := ctx, true
+			if provider.Identifier() == "antigravity" {
+				inferCtx = context.WithValue(context.Background(), "cliproxy.roundtripper", trustedEndpointTransport{t: t, crafted: "fixture.invalid"})
+				followsBaseURL = false
+			}
+			_, err = provider.Execute(inferCtx, auth, exec.Request{Model: "fixture-model", Payload: []byte(`{"model":"fixture-model","messages":[{"role":"user","content":"fixture"}],"max_tokens":8,"program":"cedar_ember","grant_id":"fixture"}`)}, exec.Options{SourceFormat: translator.FormatOpenAI})
+			if followsBaseURL && !errors.Is(err, httptransport.ErrResetRateLimitsDenied) {
 				t.Fatalf("inference expected denial, got %v", err)
 			}
-			_, err = provider.ExecuteStream(ctx, auth, exec.Request{Model: "fixture-model", Payload: []byte(`{"model":"fixture-model","messages":[{"role":"user","content":"fixture"}],"max_tokens":8,"stream":true,"program":"cedar_ember","grant_id":"fixture"}`)}, exec.Options{SourceFormat: translator.FormatOpenAI, Stream: true})
-			if !errors.Is(err, httptransport.ErrResetRateLimitsDenied) {
+			if !followsBaseURL && err == nil {
+				t.Fatal("inference expected the fixture transport to stop the send")
+			}
+			_, err = provider.ExecuteStream(inferCtx, auth, exec.Request{Model: "fixture-model", Payload: []byte(`{"model":"fixture-model","messages":[{"role":"user","content":"fixture"}],"max_tokens":8,"stream":true,"program":"cedar_ember","grant_id":"fixture"}`)}, exec.Options{SourceFormat: translator.FormatOpenAI, Stream: true})
+			if followsBaseURL && !errors.Is(err, httptransport.ErrResetRateLimitsDenied) {
 				t.Fatalf("stream inference expected denial, got %v", err)
+			}
+			if !followsBaseURL && err == nil {
+				t.Fatal("stream inference expected the fixture transport to stop the send")
 			}
 		})
 	}
