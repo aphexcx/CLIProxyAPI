@@ -276,7 +276,8 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 		identitySelector.rebindOnNever = false
 		identitySelector.rebindOnQuotaOnly = false
 		var reservation *weightedReservation
-		_, _, _ = identitySelector.pickLCP(ctx, "claude", model, opts, []*Auth{selected}, selectorLogEntry(ctx), &reservation)
+		forced := []*Auth{selected}
+		_, _, _ = identitySelector.pickLCP(ctx, "claude", model, opts, forced, selectorLogEntry(ctx), &reservation, isAntigravityPromptCacheKeepalive("claude", forced, opts), opts.Metadata != nil)
 		reservation.finish(false)
 		if matched := sessionMetadataString(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); matched != "" {
 			identity = cliproxysession.BoundSessionIdentity(matched)
