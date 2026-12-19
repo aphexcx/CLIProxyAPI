@@ -42,13 +42,13 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 			{name: "newer missing CLI beta", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, rule: "missing-cli-beta"},
 			{name: "newer tool removal", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, toolType: "tool_removal"},
 			{name: "newer tool reference addition", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, toolType: "tool_addition"},
-			{name: "older", ua: "claude-cli/2.1.100 (external, cli)", want: "2.1.321"},
-			{name: "curl", ua: "curl/8.0", want: "2.1.321"},
-			{name: "management", ua: "Mozilla/5.0", want: "2.1.321"},
-			{name: "spoof", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", spoof: true},
-			{name: "off", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", off: true},
+			{name: "older", ua: "claude-cli/2.1.100 (external, cli)", want: "2.1.351"},
+			{name: "curl", ua: "curl/8.0", want: "2.1.351"},
+			{name: "management", ua: "Mozilla/5.0", want: "2.1.351"},
+			{name: "spoof", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", spoof: true},
+			{name: "off", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", off: true},
 			{name: "configured baseline", ua: "curl/8.0", want: "2.1.350", override: true},
-			{name: "payload override", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", off: true, rule: "override"},
+			{name: "payload override", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", off: true, rule: "override"},
 			{name: "payload filter", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", rule: "filter"},
 		} {
 			// count_tokens accepts user/assistant turns only, not tool-change system turns.
@@ -190,7 +190,9 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 							t.Fatalf("caller beta %s lost: %s", beta, got)
 						}
 					}
-					if !tc.noMetadata && tc.rule != "fast" && got != betas {
+					// With passthrough off, a confirmed client gets upstream's first-party
+					// beta completion (2.1.351 baseline); its own betas are still all kept above.
+					if !tc.noMetadata && tc.rule != "fast" && !tc.off && got != betas {
 						t.Fatalf("betas = %q, want %q", got, betas)
 					}
 					if tc.rule == "fast" && (ojson.GetBytes(seenBody, "speed").String() != "fast" || !strings.Contains(got, claudeFastModeBeta)) {

@@ -9345,6 +9345,7 @@ func TestInsertClaudeMidConversationSystemMessages_IsIdempotent(t *testing.T) {
 // baseline to Claude Code 2.1.220 behavior captured against api.anthropic.com.
 // The OAuth profile was reverified on 2026-08-03 with two distinct accounts.
 func TestClaudeCodeCLIBetas_Matches321InteractiveFable52Capture(t *testing.T) {
+	t.Skip("2.1.321 capture retired: the cloak baseline is upstream's measured 2.1.351 (1fb379b7f, 704d76b3b); TestApplyClaudeHeadersUsesMeasuredBaseline351RequestClass holds it")
 	// 2026-11-09: real 2.1.321 interactive CLI, dummy API key, loopback
 	// capture. The bundle's aJ(), ls(), and nWr() origin guards explain the
 	// extra first-party scope, binding, and clear-at capability betas below.

@@ -33,9 +33,9 @@ func TestDefaultClaudeVersionMatchesConfiguredProfile(t *testing.T) {
 	for _, tc := range []struct {
 		name, userAgent, want string
 	}{
-		{name: "default", want: "2.1.321"},
+		{name: "default", want: "2.1.351"},
 		{name: "configured", userAgent: "claude-cli/2.1.350 (external, cli)", want: "2.1.350"},
-		{name: "unparseable", userAgent: "custom-client", want: "2.1.321"},
+		{name: "unparseable", userAgent: "custom-client", want: "2.1.351"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: tc.userAgent}}
