@@ -55,10 +55,12 @@ func (s *ModelState) recordNonQuotaFailure(at time.Time, force bool, deadline ti
 	s.NonQuota = f
 }
 
+// releaseModelWrap promotes the independent layer with its nested layers, so a
+// block kept beneath a reported quota survives the promotion.
 func releaseModelWrap(s *ModelState, now time.Time) {
 	executed, observed, reset := s.UpdatedAt, s.LastObservedAt, s.QuotaResetAt
 	if shadow := s.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
-		*s = *shadow.cloneShallow()
+		*s = *shadow.Clone()
 	} else {
 		resetModelState(s, executed)
 	}
