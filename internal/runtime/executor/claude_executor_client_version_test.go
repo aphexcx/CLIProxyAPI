@@ -119,10 +119,14 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					payload = doc.Bytes()
 				}
 				if !tc.noMetadata {
+					// A real client's build fingerprint over its own first user text
+					// ("hi") and version, so any version rewrite on the way out can
+					// reproduce it and is not skipped as it would be for a fake one.
+					clientVersion := "2.1.400." + computeFingerprint("hi", "2.1.400")
 					doc := ojson.NewDoc(payload)
-					_ = doc.SetRawBytes("system", []byte(`[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.400.abc; cc_entrypoint=cli;"}]`))
+					_ = doc.SetRawBytes("system", []byte(`[{"type":"text","text":"x-anthropic-billing-header: cc_version=`+clientVersion+`; cc_entrypoint=cli;"}]`))
 					if tc.name == "newer sdk" {
-						_ = doc.Set("system.0.text", "x-anthropic-billing-header: cc_version=2.1.400.abc; cc_entrypoint=sdk-cli;")
+						_ = doc.Set("system.0.text", "x-anthropic-billing-header: cc_version="+clientVersion+"; cc_entrypoint=sdk-cli;")
 					}
 					payload = doc.Bytes()
 				}
@@ -265,10 +269,10 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					if tc.rule == "" && !strings.Contains(billing, "cc_entrypoint="+entrypoint+";") {
 						t.Fatalf("billing entrypoint disagrees with User-Agent: %q", billing)
 					}
+					// The body's billing version agrees with the User-Agent: a verified
+					// newer client keeps its own, and with the rollback on a stabilized
+					// seat the device profile rewrites both to the baseline.
 					billingVersion := want
-					if tc.off {
-						billingVersion = "2.1.400"
-					}
 					if tc.rule == "override" && billing != "operator billing override" {
 						t.Fatalf("payload override was overwritten: %q", billing)
 					} else if tc.rule == "filter" && ojson.GetBytes(seenBody, "system").Exists() {
@@ -276,12 +280,12 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					} else if tc.rule == "" && !strings.Contains(billing, "cc_version="+billingVersion+".") {
 						t.Fatalf("billing = %q", billing)
 					}
-					if tc.off && tc.rule == "" {
+					if want == "2.1.400" && !tc.noMetadata && tc.rule == "" {
 						// The Anthropic transport appends its CCH signature to the
-						// existing billing block, as main does.
+						// client's own billing block, as main does.
 						original := ojson.GetBytes(payload, "system.0.text").String()
 						if !strings.HasPrefix(billing, original) || ojson.GetBytes(seenBody, "system.#").Int() != 1 {
-							t.Fatal("rollback rewrote the native system prompt")
+							t.Fatalf("native billing block rewritten: %q", billing)
 						}
 					}
 					if tc.spoof {
