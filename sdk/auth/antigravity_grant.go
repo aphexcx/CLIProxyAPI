@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"io"
 	"net/http"
 	"net/url"
@@ -71,7 +72,7 @@ func ExchangeAntigravityGrant(ctx context.Context, client *http.Client, refreshT
 	// and Go-http-client/1.1 on HTTP/1.1, matching the negotiated wire protocol.
 
 	reqStart := now()
-	httpResp, errDo := client.Do(httpReq)
+	httpResp, errDo := httptransport.Do(client, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}

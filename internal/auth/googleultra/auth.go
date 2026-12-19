@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"io"
 	"net/http"
 	"net/url"
@@ -314,7 +315,7 @@ func (a *GoogleUltraAuth) RevokeToken(ctx context.Context, refreshToken string) 
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, errDo := a.httpClient.Do(req)
+	resp, errDo := httptransport.Do(a.httpClient, req)
 	if errDo != nil {
 		return fmt.Errorf("google-ultra: revoke request failed")
 	}
@@ -380,7 +381,7 @@ func (a *GoogleUltraAuth) postToken(ctx context.Context, form url.Values, priv *
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("DPoP", proof)
 
-	resp, errDo := a.httpClient.Do(req)
+	resp, errDo := httptransport.Do(a.httpClient, req)
 	if errDo != nil {
 		return nil, fmt.Errorf("google-ultra: token request failed: %w", errDo)
 	}

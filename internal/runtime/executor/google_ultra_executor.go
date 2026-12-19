@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"io"
 	"net/http"
 	"slices"
@@ -102,7 +103,7 @@ func (e *GoogleUltraExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		return nil, errPrep
 	}
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	return httpClient.Do(httpReq)
+	return httptransport.Do(httpClient, httpReq)
 }
 
 // Execute performs a non-streaming request against interactions:createPerUserQuota.
@@ -153,7 +154,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := httptransport.Do(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return resp, errDo
@@ -253,7 +254,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := httptransport.Do(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return nil, errDo
@@ -711,7 +712,7 @@ func (e *GoogleUltraExecutor) fetchGoogleUltraUsageQuota(ctx context.Context, ht
 	}
 	httpReq.Header = headers.Clone()
 
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := httptransport.Do(httpClient, httpReq)
 	if errDo != nil {
 		log.Debugf("google-ultra executor: usage quota lookup failed: %v", errDo)
 		return helps.GoogleUltraUsageQuota{}, false, false

@@ -150,7 +150,7 @@ func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, errDo := client.Do(req)
+	resp, errDo := httptransport.Do(client, req)
 	if errDo != nil {
 		log.WithError(errDo).Debug("antigravity grounding url: execute rewriteUri request failed")
 		return rawURL

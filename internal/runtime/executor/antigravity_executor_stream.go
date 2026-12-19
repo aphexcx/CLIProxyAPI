@@ -531,7 +531,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
-				nextResp, errDo := tracedClient.Do(nextReq)
+				nextResp, errDo := httptransport.Do(tracedClient, nextReq)
 				if errDo != nil {
 					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)

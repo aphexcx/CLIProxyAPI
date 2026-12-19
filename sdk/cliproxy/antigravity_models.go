@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"io"
 	"maps"
 	"math/rand/v2"
@@ -2201,7 +2202,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		}
 
 		reqStart := antigravityNowFunc()
-		resp, errHTTP := client.Do(httpReq)
+		resp, errHTTP := httptransport.Do(client, httpReq)
 		if errHTTP != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("execute aicode token request: %w", errHTTP)
 		}

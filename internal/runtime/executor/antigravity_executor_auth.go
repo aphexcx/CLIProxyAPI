@@ -680,7 +680,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	httpClient, cleanup := newAntigravityAICodeOAuthHTTPClient(ctx, e.cfg, auth)
 	defer cleanup()
 	reqStart := antigravityNow()
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "aicode_oauth_refresh").Do(httpReq)
+	httpResp, errDo := httptransport.Do(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "aicode_oauth_refresh"), httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}

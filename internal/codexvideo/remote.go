@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -246,7 +247,7 @@ func (r Remote) postBackendJSON(ctx context.Context, client *http.Client, target
 	}
 	r.setAuthHeaders(req.Header)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := httptransport.Do(client, req)
 	if err != nil {
 		return nil, fmt.Errorf("codexvideo: request %s: %w", target, err)
 	}
@@ -326,7 +327,7 @@ func putBlob(ctx context.Context, client *http.Client, target *url.URL, uploadHe
 			serverDelay time.Duration
 			hasDelay    bool
 		)
-		resp, errDo := client.Do(req)
+		resp, errDo := httptransport.Do(client, req)
 		if errDo != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -473,7 +474,7 @@ func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte, 
 	s.setHeaders(req.Header)
 	req.Header.Set("Accept", "text/event-stream, application/json")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
+	resp, err := httptransport.Do(s.client, req)
 	if err != nil {
 		return nil, fmt.Errorf("codexvideo: MCP request: %w", err)
 	}
@@ -539,7 +540,7 @@ func (s *mcpSession) close(ctx context.Context) {
 		return
 	}
 	s.setHeaders(req.Header)
-	resp, err := s.client.Do(req)
+	resp, err := httptransport.Do(s.client, req)
 	if err != nil {
 		return
 	}

@@ -1820,7 +1820,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, path stri
 		client = &copyClient
 	}
 
-	resp, errDo := client.Do(httpReq)
+	resp, errDo := httptransport.Do(client, httpReq)
 	if errDo != nil {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: execute request: %w", path, errDo)
 	}

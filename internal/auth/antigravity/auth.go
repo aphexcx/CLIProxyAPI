@@ -1583,7 +1583,7 @@ func (o *AntigravityAuth) ClaimAICodeBankedQuotaResetWithAuthMode(ctx context.Co
 		}
 	}
 
-	resp, errDo := noRedirectHTTPClient(client).Do(req)
+	resp, errDo := httptransport.Do(noRedirectHTTPClient(client), req)
 	if errDo != nil {
 		return nil, fmt.Errorf("antigravity aicode claimBankedQuotaReset: execute request: %w", errDo)
 	}
@@ -1657,7 +1657,7 @@ func (o *AntigravityAuth) ClaimBankedQuotaReset(ctx context.Context, accessToken
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", o.shortUserAgent())
 
-	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
+	resp, errDo := httptransport.Do(noRedirectHTTPClient(o.httpClient), req)
 	if errDo != nil {
 		return nil, fmt.Errorf("execute request: %w", errDo)
 	}
