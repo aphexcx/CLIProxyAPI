@@ -1652,7 +1652,9 @@ func applyClaudeHeadersWithDeviceProfile(
 		if advisorNeeded {
 			baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 		}
-		willMergePassthroughFirstParty := isAnthropicBase && !countTokens && !helperProfile && !wirePolicy.Uncloak && !wirePolicy.ExplicitNever && !helps.IsClaudeProbeOrHelperRequest(body) && (applyCLIFingerprint || useOAuthBetas)
+		// A verified newer client's own beta set is authoritative (passthroughVersion):
+		// the baseline's first-party betas are not merged into it.
+		willMergePassthroughFirstParty := !passthroughVersion && isAnthropicBase && !countTokens && !helperProfile && !wirePolicy.Uncloak && !wirePolicy.ExplicitNever && !helps.IsClaudeProbeOrHelperRequest(body) && (applyCLIFingerprint || useOAuthBetas)
 		// Measured Haiku helper requests already carry their own cache-ttl beta
 		// choice (omitting extended-cache-ttl on 2.1.220/2.1.280/2.1.351 probes/title
 		// helpers), while helpers arriving via ANTHROPIC_BASE_URL still need
