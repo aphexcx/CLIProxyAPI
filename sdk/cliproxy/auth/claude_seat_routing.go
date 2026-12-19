@@ -88,6 +88,14 @@ func onlyClaudeProviders(providers []string) bool {
 	return true
 }
 
+// claudeRouterYieldsToPlugin reports whether a plugin owns session placement:
+// an active plugin scheduler, a session-binding advisor or a session-binding
+// restorer. The Claude seat router then leaves placement and the session
+// lookup to the plugin, as it already does for an active scheduler.
+func claudeRouterYieldsToPlugin(scheduler PluginScheduler) bool {
+	return isPluginSchedulerActive(scheduler) || snapshotSessionBindingAdvisor(scheduler) != nil || snapshotSessionBindingRestorer(scheduler) != nil
+}
+
 func (m *Manager) claudeSelector(selector Selector, providers []string, tried map[string]struct{}) Selector {
 	if !onlyClaudeProviders(providers) {
 		return selector

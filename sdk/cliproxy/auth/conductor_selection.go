@@ -1013,7 +1013,7 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	}
 
 	var authID, status string
-	if _, automaticClaude := m.claudeSelector(sel, []string{provider}, nil).(*claudeSeatSelector); automaticClaude {
+	if _, automaticClaude := m.claudeSelector(sel, []string{provider}, nil).(*claudeSeatSelector); automaticClaude && !claudeRouterYieldsToPlugin(m.snapshotPluginSchedulerRef()) {
 		authID, status = m.claudeSeats.lookup(sessionID)
 	} else if observerWithFilter, ok := sel.(interface {
 		LookupAffinity(provider, model, sessionID string, authFilters ...func(authID string) bool) (string, string)
@@ -2751,7 +2751,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	m.mu.RLock()
 	selector := m.selector
 	selectorGen := m.selectorGeneration.Load()
-	if !pluginSchedulerActive {
+	if !pluginSchedulerActive && sessionBindingAdvisor == nil && sessionBindingRestorer == nil {
 		selector = m.claudeSelector(selector, []string{provider}, tried)
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
@@ -3325,7 +3325,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	m.mu.RLock()
 	selector := m.selector
 	selectorGen := m.selectorGeneration.Load()
-	if !pluginSchedulerActive {
+	if !pluginSchedulerActive && sessionBindingAdvisor == nil && sessionBindingRestorer == nil {
 		selector = m.claudeSelector(selector, providers, tried)
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
