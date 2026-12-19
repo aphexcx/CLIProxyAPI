@@ -279,10 +279,14 @@ func (s *claudeSeatSelector) Pick(ctx context.Context, _ string, model string, o
 	if lcp {
 		// Reuse the configured matcher's identity/tree bookkeeping after the seat
 		// decision. A single forced candidate prevents it from changing placement.
-		identitySelector := *s.affinity
-		identitySelector.fallback = &FillFirstSelector{}
-		identitySelector.rebindOnNever = false
-		identitySelector.rebindOnQuotaOnly = false
+		identitySelector := &SessionAffinitySelector{
+			fallback:         &FillFirstSelector{},
+			cache:            s.affinity.cache,
+			matcher:          s.affinity.matcher,
+			subagentAffinity: s.affinity.subagentAffinity,
+		}
+		identitySelector.rebindOnNeverModels.Store(s.affinity.rebindOnNeverModels.Load())
+		identitySelector.inheritHostStartedAt(s.affinity.hostStartedAt())
 		var reservation *weightedReservation
 		forced := []*Auth{selected}
 		_, _, _ = identitySelector.pickLCP(ctx, "claude", model, opts, forced, selectorLogEntry(ctx), &reservation, isAntigravityPromptCacheKeepalive("claude", forced, opts), opts.Metadata != nil)
