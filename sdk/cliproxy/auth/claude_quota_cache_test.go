@@ -201,7 +201,11 @@ func TestClaudeQuotaRejectedCredentialCancelsStalledRead(t *testing.T) {
 	})
 }
 
-func TestClaudeQuotaResetRearmsSleepingLoop(t *testing.T) {
+// A manual reset is quota-only (upstream a3055755c): it keeps a seat's invalid
+// grant, so the seat stays out of the usage poll and the sleeping loop stays
+// asleep. The eligibility notify in ResetQuota still wakes the loop for any
+// reset that changes eligibility.
+func TestClaudeQuotaResetLeavesInvalidGrantSeatAsleep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, a, b := newClaudeQuotaManager(t)
 		m.Remove(context.Background(), b)
@@ -223,8 +227,14 @@ func TestClaudeQuotaResetRearmsSleepingLoop(t *testing.T) {
 			t.Fatal(errReset)
 		}
 		synctest.Wait()
-		if calls.Load() != 1 {
-			t.Fatal("cooldown reset did not wake the sole seat without another event")
+		if calls.Load() != 0 {
+			t.Fatal("a quota-only reset polled a seat that still holds an invalid grant")
+		}
+		m.mu.RLock()
+		eligible := claudeQuotaEligible(m.auths[a])
+		m.mu.RUnlock()
+		if eligible {
+			t.Fatal("a quota-only reset cleared the seat's invalid grant")
 		}
 	})
 }

@@ -42,13 +42,13 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 			{name: "newer missing CLI beta", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, rule: "missing-cli-beta"},
 			{name: "newer tool removal", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, toolType: "tool_removal"},
 			{name: "newer tool reference addition", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", noMetadata: true, toolType: "tool_addition"},
-			{name: "older", ua: "claude-cli/2.1.100 (external, cli)", want: "2.1.321"},
-			{name: "curl", ua: "curl/8.0", want: "2.1.321"},
-			{name: "management", ua: "Mozilla/5.0", want: "2.1.321"},
-			{name: "spoof", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", spoof: true},
-			{name: "off", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", off: true},
+			{name: "older", ua: "claude-cli/2.1.100 (external, cli)", want: "2.1.351"},
+			{name: "curl", ua: "curl/8.0", want: "2.1.351"},
+			{name: "management", ua: "Mozilla/5.0", want: "2.1.351"},
+			{name: "spoof", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", spoof: true},
+			{name: "off", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", off: true},
 			{name: "configured baseline", ua: "curl/8.0", want: "2.1.350", override: true},
-			{name: "payload override", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.321", off: true, rule: "override"},
+			{name: "payload override", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.351", off: true, rule: "override"},
 			{name: "payload filter", ua: "claude-cli/2.1.400 (external, cli)", want: "2.1.400", rule: "filter"},
 		} {
 			// count_tokens accepts user/assistant turns only, not tool-change system turns.
@@ -119,10 +119,14 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					payload = doc.Bytes()
 				}
 				if !tc.noMetadata {
+					// A real client's build fingerprint over its own first user text
+					// ("hi") and version, so any version rewrite on the way out can
+					// reproduce it and is not skipped as it would be for a fake one.
+					clientVersion := "2.1.400." + computeFingerprint("hi", "2.1.400")
 					doc := ojson.NewDoc(payload)
-					_ = doc.SetRawBytes("system", []byte(`[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.400.abc; cc_entrypoint=cli;"}]`))
+					_ = doc.SetRawBytes("system", []byte(`[{"type":"text","text":"x-anthropic-billing-header: cc_version=`+clientVersion+`; cc_entrypoint=cli;"}]`))
 					if tc.name == "newer sdk" {
-						_ = doc.Set("system.0.text", "x-anthropic-billing-header: cc_version=2.1.400.abc; cc_entrypoint=sdk-cli;")
+						_ = doc.Set("system.0.text", "x-anthropic-billing-header: cc_version="+clientVersion+"; cc_entrypoint=sdk-cli;")
 					}
 					payload = doc.Bytes()
 				}
@@ -190,7 +194,9 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 							t.Fatalf("caller beta %s lost: %s", beta, got)
 						}
 					}
-					if !tc.noMetadata && tc.rule != "fast" && got != betas {
+					// With passthrough off, a confirmed client gets upstream's first-party
+					// beta completion (2.1.351 baseline); its own betas are still all kept above.
+					if !tc.noMetadata && tc.rule != "fast" && !tc.off && got != betas {
 						t.Fatalf("betas = %q, want %q", got, betas)
 					}
 					if tc.rule == "fast" && (ojson.GetBytes(seenBody, "speed").String() != "fast" || !strings.Contains(got, claudeFastModeBeta)) {
@@ -263,10 +269,10 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					if tc.rule == "" && !strings.Contains(billing, "cc_entrypoint="+entrypoint+";") {
 						t.Fatalf("billing entrypoint disagrees with User-Agent: %q", billing)
 					}
+					// The body's billing version agrees with the User-Agent: a verified
+					// newer client keeps its own, and with the rollback on a stabilized
+					// seat the device profile rewrites both to the baseline.
 					billingVersion := want
-					if tc.off {
-						billingVersion = "2.1.400"
-					}
 					if tc.rule == "override" && billing != "operator billing override" {
 						t.Fatalf("payload override was overwritten: %q", billing)
 					} else if tc.rule == "filter" && ojson.GetBytes(seenBody, "system").Exists() {
@@ -274,12 +280,12 @@ func testClaudeExecutorClientVersion(t *testing.T, stabilized bool) {
 					} else if tc.rule == "" && !strings.Contains(billing, "cc_version="+billingVersion+".") {
 						t.Fatalf("billing = %q", billing)
 					}
-					if tc.off && tc.rule == "" {
+					if want == "2.1.400" && !tc.noMetadata && tc.rule == "" {
 						// The Anthropic transport appends its CCH signature to the
-						// existing billing block, as main does.
+						// client's own billing block, as main does.
 						original := ojson.GetBytes(payload, "system.0.text").String()
 						if !strings.HasPrefix(billing, original) || ojson.GetBytes(seenBody, "system.#").Int() != 1 {
-							t.Fatal("rollback rewrote the native system prompt")
+							t.Fatalf("native billing block rewritten: %q", billing)
 						}
 					}
 					if tc.spoof {

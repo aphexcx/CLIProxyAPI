@@ -80,12 +80,12 @@ func TestClaudeRequestVersionDoesNotPersistSoftwareOrChangePlatform(t *testing.T
 	if request.Header.Get("X-Stainless-OS") != "Linux" || request.Header.Get("X-Stainless-Arch") != "x64" {
 		t.Fatal("request version changed the seat platform")
 	}
-	if DefaultClaudeVersion(cfg) != "2.1.321" || ClaudeRequestVersion(nil, cfg) != "2.1.321" {
+	if DefaultClaudeVersion(cfg) != "2.1.351" || ClaudeRequestVersion(nil, cfg) != "2.1.351" {
 		t.Fatal("newer request changed the configured baseline")
 	}
 	ApplyClaudeDefaultDeviceProfileHeaders(request, cfg)
 	ApplyClaudeRequestVersionHeaders(request, nil, DetectClaudeCodeRequest(nil, nil, false, cfg), false)
-	if got := request.Header.Get("User-Agent"); got != "claude-cli/2.1.321 (external, cli)" {
+	if got := request.Header.Get("User-Agent"); got != "claude-cli/2.1.351 (external, cli)" {
 		t.Fatalf("next caller inherited newer software: %q", got)
 	}
 }
