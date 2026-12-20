@@ -5,37 +5,45 @@ entrypoint.sh runs this at every boot. It:
 
 1. refuses to go on when anything but <data dir>/config.yaml could configure
    the hub: MANAGEMENT_PASSWORD, a store or control-plane selector in the
-   environment, or a <data dir>/.env (the hub loads ./.env at its start);
+   environment, or a <data dir>/.env (the hub loads ./.env at its start); and
+   when one of the retired outside secrets is set, or the door's routes
+   (CENTRAL_HUB_DOOR_ROUTES) do not pass their check;
 2. renders <data dir>/config.yaml from config.template.yaml at the FIRST boot
    only (mode 0600), from CENTRAL_HUB_MANAGEMENT_SECRET, with the outside
-   group already in it when its secrets are set: one write, checked in full
-   before it is made, and no previous file;
+   group already in it when the volume holds an enrollment: one write,
+   checked in full before it is made, and no previous file;
 3. at every later boot, manages the one top-level block it owns, `api-keys`
-   (the outside group), from CENTRAL_HUB_OUTSIDE_BASE_URL and
-   CENTRAL_HUB_OUTSIDE_API_KEY: written when both are set, removed when they
-   are not. Every candidate is parsed and compared with the saved file before
-   it replaces it, and the saved file is kept beside it as config.yaml.prev
-   (never while it still holds the management secret unhashed); a candidate
-   that fails leaves the saved file in place and the hub starts on it;
+   (the outside group), from the enrollment on the volume (<data
+   dir>/outside.json, written by the door's one-time enrollment page): written
+   in the enrollment's shape when it is there, removed when it is not. Every
+   candidate is parsed and compared with the saved file before it replaces
+   it, and the saved file is kept beside it as config.yaml.prev (never while
+   it still holds the management secret unhashed); a candidate that fails
+   leaves the saved file in place and the hub starts on it;
 4. refuses to let the hub start on a config that would open management to
-   remote callers or serve every caller.
+   remote callers, serve every caller, or listen anywhere but loopback.
 
-It never touches client keys or seats, and it never prints a secret.
+It never touches client keys or seats, and it never prints a secret. The door
+(door.py) and the admin road (hubadmin.py) import it, so the enrollment's
+checks and the outside group's shape have one source.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import sys
+from urllib.parse import urlsplit
 
 import yaml
 
 OWNED_KEY = "api-keys"
 BEGIN = "# BEGIN central-hub outside group"
 END = "# END central-hub outside group"
-BEGIN_LINE = BEGIN + " (entrypoint.sh rewrites this block at every boot from the CENTRAL_HUB_OUTSIDE_* secrets)\n"
+BEGIN_LINE = BEGIN + " (entrypoint.sh rewrites this block at every boot from the enrollment on the volume)\n"
 END_LINE = END + "\n"
 OWNED_LINE = re.compile(r"""^(api-keys|"api-keys"|'api-keys')\s*:""")
 PLACEHOLDER = re.compile(r"@[A-Z_]+@")
@@ -53,9 +61,56 @@ BCRYPT = re.compile(r"\$2[aby]\$..\$[./A-Za-z0-9]{53}")
 # (cmd/server/main.go reads each in upper and lower case).
 OTHER_SOURCE = re.compile(r"(?i)HOME_JWT|(PGSTORE|GITSTORE|OBJECTSTORE)_.+")
 
+# The enrollment: the outside endpoint's address, key and API format, saved
+# by the door on the volume. It is the outside group's one source.
+RECORD_NAME = "outside.json"
+# The two secrets that carried the outside group before the enrollment page.
+# They are retired: with them set, the outside key would pass through an
+# operator's hands, and there would be two sources that can disagree.
+RETIRED_SECRETS = ("CENTRAL_HUB_OUTSIDE_BASE_URL", "CENTRAL_HUB_OUTSIDE_API_KEY")
+# Each API format is written as its own provider's group (the hub's own
+# map): the template it is rendered from, and the credential group name the
+# hub gives it, which client-key policies and the meter use.
+SHAPES = {
+    "messages": {"provider": "claude", "template": "outside-group.template.yaml", "group": "outside"},
+    "responses": {"provider": "codex", "template": "outside-group.responses.template.yaml",
+                  "group": "codex-api-key"},
+    "chat": {"provider": "openai-compatibility", "template": "outside-group.chat.template.yaml",
+             "group": "openai-compatible-outside-api-key"},
+}
+PROVIDERS = sorted(shape["provider"] for shape in SHAPES.values())
+HOSTNAME = re.compile(r"[A-Za-z0-9.-]{1,253}")
+API_KEY = re.compile(r"[!-~]{8,4096}")
+BASE_URL_MAX = 1024
+# One model name, as the outside endpoint knows it and as the hub publishes it
+# (behind the prefix). No slash (it would read as a prefix) and no "(" (a
+# thinking suffix belongs to a request, not to a name).
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# A name the hub publishes: a model, behind at most one prefix.
+HUB_MODEL = re.compile(r"(%s/)?%s" % (PREFIX.pattern, MODEL.pattern))
+LEVEL = re.compile(r"[a-z]{1,16}")
+# The routes the door can pass, each with its own end-of-stream rules.
+DOOR_ROUTES = ("/v1/responses", "/v1/chat/completions", "/v1/messages")
+HEADER = re.compile(r"[a-z0-9-]{1,64}")
+# Headers the door builds itself, or that would let a caller speak for the
+# door or the network: a route can never pass these on.
+HEADER_REFUSED = re.compile(r"(?i)(authorization|host|content-length|content-type|accept|accept-encoding|"
+                            r"transfer-encoding|connection|keep-alive|te|trailer|upgrade|cookie|forwarded|"
+                            r"via|x-real-ip|x-management-key|x-forwarded-.*|proxy-.*|x-api-key)")
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+DOOR_PORT_DEFAULT = 8080
+
 
 class Refused(Exception):
     """A step that must not go ahead; the message never carries a secret."""
+
+
+class Invalid(Refused):
+    """An enrollment value that does not pass; `field` is one fixed word."""
+
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
 
 
 def log(message):
@@ -124,29 +179,103 @@ def render_first_boot(template, management_secret, auth_dir):
     return text
 
 
-def outside_block(template_dir, env):
-    """The owned block's text from the secrets, or None when they are absent."""
-    base_url = env.get("CENTRAL_HUB_OUTSIDE_BASE_URL", "").strip()
-    api_key = env.get("CENTRAL_HUB_OUTSIDE_API_KEY", "").strip()
-    if not base_url and not api_key:
-        return None
-    if not base_url or not api_key:
-        log("only one of CENTRAL_HUB_OUTSIDE_BASE_URL and CENTRAL_HUB_OUTSIDE_API_KEY is set: no outside group")
-        return None
-    priority = env.get("CENTRAL_HUB_OUTSIDE_PRIORITY", "1").strip()
-    if not PRIORITY.fullmatch(priority) or not PRIORITY_MIN <= int(priority) <= PRIORITY_MAX:
-        raise Refused("CENTRAL_HUB_OUTSIDE_PRIORITY is not an integer the hub can read (64-bit)")
-    with open(os.path.join(template_dir, "outside-group.template.yaml"), encoding="utf-8") as handle:
-        template = handle.read()
-    return fill(template, {
-        "OUTSIDE_BASE_URL": quote(base_url),
-        "OUTSIDE_API_KEY": quote(api_key),
-        "OUTSIDE_PREFIX": quote(outside_prefix(env)),
-        "OUTSIDE_PRIORITY": str(int(priority)),
-    })
+# ---- the enrollment ----------------------------------------------------------
+
+def check_base_url(base):
+    """The outside endpoint's address, or Invalid('address'). Its trailing slash is dropped."""
+    if not isinstance(base, str) or not base or len(base) > BASE_URL_MAX:
+        raise Invalid("address", "the address is empty or too long")
+    if "\\" in base or "@" in base or any(ch.isspace() or not " " < ch < "\x7f" for ch in base):
+        raise Invalid("address", "the address holds a character it may not")
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError:
+        raise Invalid("address", "the address does not parse")
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        raise Invalid("address", "the address is not https, or names a user")
+    if not parts.hostname or not HOSTNAME.fullmatch(parts.hostname) or port not in (None, 443):
+        raise Invalid("address", "the address's host or port is not one this hub calls")
+    if parts.query or parts.fragment or "?" in base or "#" in base:
+        raise Invalid("address", "the address has a query or a fragment")
+    return base.rstrip("/")
 
 
-def outside_prefix(env):
+def refused_host(hostname, refused_domains):
+    """True when hostname is, or is under, one of refused_domains."""
+    host = hostname.lower().rstrip(".")
+    for domain in refused_domains:
+        domain = domain.strip().lower().rstrip(".")
+        if domain and (host == domain or host.endswith("." + domain)):
+            return True
+    return False
+
+
+def check_record(record):
+    """The enrollment in its one form, or Invalid naming the field that fails."""
+    if not isinstance(record, dict):
+        raise Invalid("format", "the enrollment is not a mapping")
+    shape = record.get("shape")
+    if shape not in SHAPES:
+        raise Invalid("format", "the API format is not one of %s" % ", ".join(sorted(SHAPES)))
+    base = check_base_url(record.get("base-url"))
+    key = record.get("api-key")
+    if not isinstance(key, str) or not API_KEY.fullmatch(key):
+        raise Invalid("key", "the key is not 8 to 4096 printable characters without spaces")
+    return {"shape": shape, "base-url": base, "api-key": key}
+
+
+def record_check(record):
+    """A short check of a saved enrollment: the page shows it to the person who saved, and the admin road
+    prints it, so the two can be compared aloud. 32 bits of a hash: it names neither the address nor the key."""
+    digest = hashlib.sha256(("central-hub enrollment\n%s\n%s\n%s" % (
+        record["shape"], record["base-url"], record["api-key"])).encode()).hexdigest()
+    return digest[:4] + "-" + digest[4:8]
+
+
+def record_path(data_dir):
+    return os.path.join(data_dir, RECORD_NAME)
+
+
+def read_record(data_dir):
+    """The saved enrollment, None when there is none, or Refused.
+
+    The file must be a regular file of this user, readable by no one else.
+    """
+    path = record_path(data_dir)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise Refused("%s cannot be opened (%s)" % (RECORD_NAME, type(err).__name__))
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Refused("%s is not a 0600 file of this user" % RECORD_NAME)
+        try:
+            record = json.load(handle)
+        except ValueError:
+            raise Refused("%s does not parse" % RECORD_NAME)
+    return check_record(record)
+
+
+def write_record(data_dir, record):
+    """Save the enrollment (0600, this user). The caller holds the admin lock."""
+    write_0600(record_path(data_dir), json.dumps(check_record(record), sort_keys=True) + "\n")
+
+
+def remove_record(data_dir):
+    try:
+        os.unlink(record_path(data_dir))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+# ---- the outside group's settings ---------------------------------------------
+
+def prefix_setting(env):
     prefix = env.get("CENTRAL_HUB_OUTSIDE_PREFIX", "outside").strip()
     if not prefix:
         raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX is empty; the prefix marks the group this entrypoint owns")
@@ -157,6 +286,84 @@ def outside_prefix(env):
         raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX starts with 'claude' (the hub publishes a model unprefixed "
                       "when the prefix equals its id)")
     return prefix
+
+
+def models_setting(env):
+    """The outside models (CENTRAL_HUB_OUTSIDE_MODELS, comma-separated), checked."""
+    names = [name.strip() for name in env.get("CENTRAL_HUB_OUTSIDE_MODELS", "").split(",") if name.strip()]
+    for name in names:
+        if not MODEL.fullmatch(name) or name.lower() == "auto":
+            raise Refused("CENTRAL_HUB_OUTSIDE_MODELS holds a name that is not a model name the hub can publish")
+    if len(set(name.lower() for name in names)) != len(names):
+        raise Refused("CENTRAL_HUB_OUTSIDE_MODELS names a model twice")
+    return names
+
+
+def levels_setting(env):
+    levels = [level.strip() for level in env.get("CENTRAL_HUB_OUTSIDE_THINKING_LEVELS", "").split(",") if level.strip()]
+    for level in levels:
+        if not LEVEL.fullmatch(level):
+            raise Refused("CENTRAL_HUB_OUTSIDE_THINKING_LEVELS holds a word that is not a thinking level")
+    return levels
+
+
+def outside_prefix(env, models=()):
+    """The prefix, refused when the hub would publish one of the group's models unprefixed."""
+    prefix = prefix_setting(env)
+    if any(prefix.lower() == name.lower() for name in models):
+        raise Refused("CENTRAL_HUB_OUTSIDE_PREFIX equals one of the outside models (the hub publishes a model "
+                      "unprefixed when the prefix equals its id)")
+    return prefix
+
+
+def group_name(shape):
+    """The credential group name the hub gives the outside group of a shape."""
+    return SHAPES[shape]["group"]
+
+
+def outside_block(template_dir, env, record):
+    """The owned block's text for an enrollment, or None when there is none."""
+    if record is None:
+        return None
+    record = check_record(record)
+    shape = record["shape"]
+    models = models_setting(env)
+    if shape != "messages" and not models:
+        raise Refused("the %s format needs CENTRAL_HUB_OUTSIDE_MODELS: its group serves only the models named"
+                      % shape)
+    priority = env.get("CENTRAL_HUB_OUTSIDE_PRIORITY", "1").strip()
+    if not PRIORITY.fullmatch(priority) or not PRIORITY_MIN <= int(priority) <= PRIORITY_MAX:
+        raise Refused("CENTRAL_HUB_OUTSIDE_PRIORITY is not an integer the hub can read (64-bit)")
+    levels = levels_setting(env)
+    listed = []
+    for name in models:
+        model = {"name": name, "alias": name}
+        if levels:
+            model["thinking"] = {"levels": levels}
+        listed.append(model)
+    with open(os.path.join(template_dir, SHAPES[shape]["template"]), encoding="utf-8") as handle:
+        # The template's own comments stay in the template: comment lines
+        # above the block would outlive it at the next boot's strip.
+        template = "".join(line for line in handle if not line.lstrip().startswith("#"))
+    values = {
+        "OUTSIDE_BASE_URL": quote(record["base-url"]),
+        "OUTSIDE_API_KEY": quote(record["api-key"]),
+        "OUTSIDE_PREFIX": quote(outside_prefix(env, models)),
+        "OUTSIDE_PRIORITY": str(int(priority)),
+    }
+    values["OUTSIDE_MODELS"] = json.dumps(listed)
+    return fill(template, values)
+
+
+def outside_mapping(template_dir, env, record):
+    """The owned block as the hub's api-keys mapping (what management takes), or {}."""
+    block = outside_block(template_dir, env, record)
+    if block is None:
+        return {}
+    owned = parse(block, "the outside group template").get(OWNED_KEY)
+    if not isinstance(owned, dict) or len(owned) != 1:
+        raise Refused("the outside group template is not one api-keys provider")
+    return owned
 
 
 def strip_owned(text):
@@ -191,25 +398,34 @@ def strip_owned(text):
     return "".join(out)
 
 
-def check_owned(doc, env):
-    """Refuse when the owned key holds anything this entrypoint did not write."""
-    if doc.get("config-version") != 8:
-        raise Refused("the saved config is not in the v8 layout, where api-keys holds upstream groups")
-    owned = doc.get(OWNED_KEY)
+def check_owned_mapping(owned, env):
+    """Refuse when an api-keys mapping holds anything this folder did not write.
+
+    Each of the three providers may hold only groups with the outside prefix,
+    so the outside group never shares its credential group with another key.
+    """
     if owned is None:
         return
     if not isinstance(owned, dict):
         raise Refused("api-keys is not the v8 upstream mapping")
-    others = sorted(str(name) for name in owned if name != "claude")
+    others = sorted(str(name) for name in owned if name not in PROVIDERS)
     if others:
         raise Refused("api-keys holds groups this entrypoint does not own: " + ", ".join(others))
-    groups = owned.get("claude") or []
-    if not isinstance(groups, list):
-        raise Refused("api-keys.claude is not a list")
-    prefix = outside_prefix(env)
-    for group in groups:
-        if not isinstance(group, dict) or group.get("prefix") != prefix:
-            raise Refused("api-keys.claude holds a group without the outside prefix")
+    prefix = prefix_setting(env)
+    for provider in PROVIDERS:
+        groups = owned.get(provider) or []
+        if not isinstance(groups, list):
+            raise Refused("api-keys.%s is not a list" % provider)
+        for group in groups:
+            if not isinstance(group, dict) or group.get("prefix") != prefix:
+                raise Refused("api-keys.%s holds a group without the outside prefix" % provider)
+
+
+def check_owned(doc, env):
+    """Refuse when the owned key holds anything this entrypoint did not write."""
+    if doc.get("config-version") != 8:
+        raise Refused("the saved config is not in the v8 layout, where api-keys holds upstream groups")
+    check_owned_mapping(doc.get(OWNED_KEY), env)
 
 
 def without_owned(doc):
@@ -239,6 +455,61 @@ def compose(current, current_doc, block, env):
     return candidate
 
 
+# ---- the door's routes -----------------------------------------------------------
+
+def door_port(env):
+    raw = env.get("CENTRAL_HUB_DOOR_PORT", str(DOOR_PORT_DEFAULT)).strip()
+    if not raw.isdigit() or not 0 < int(raw) < 65536:
+        raise Refused("CENTRAL_HUB_DOOR_PORT is not a port")
+    return int(raw)
+
+
+def model_base(name):
+    """A model name without its prefix, in lower case."""
+    return name.rsplit("/", 1)[-1].lower()
+
+
+def door_routes(env):
+    """The routes and models the door passes (CENTRAL_HUB_DOOR_ROUTES), checked.
+
+    JSON: {"<route>": {"models": {"<name a caller sends>": "<name the hub serves>"},
+    "headers": ["<request header passed on>", ...]}}. The default passes nothing.
+    """
+    raw = env.get("CENTRAL_HUB_DOOR_ROUTES", "").strip() or "{}"
+    try:
+        routes = json.loads(raw)
+    except ValueError:
+        raise Refused("CENTRAL_HUB_DOOR_ROUTES is not JSON")
+    if not isinstance(routes, dict):
+        raise Refused("CENTRAL_HUB_DOOR_ROUTES is not a JSON object")
+    out = {}
+    for path, route in routes.items():
+        if path not in DOOR_ROUTES:
+            raise Refused("CENTRAL_HUB_DOOR_ROUTES names a route the door cannot pass (only %s)"
+                          % ", ".join(DOOR_ROUTES))
+        if not isinstance(route, dict) or set(route) - {"models", "headers"}:
+            raise Refused("CENTRAL_HUB_DOOR_ROUTES: a route holds fields other than models and headers")
+        models = route.get("models")
+        if not isinstance(models, dict) or not models:
+            raise Refused("CENTRAL_HUB_DOOR_ROUTES: a route names no models")
+        for public, hub in models.items():
+            if not isinstance(hub, str) or not MODEL.fullmatch(public) or not HUB_MODEL.fullmatch(hub):
+                raise Refused("CENTRAL_HUB_DOOR_ROUTES: a model name is not one the door can pass")
+            if public.lower() == "auto" or model_base(hub) == "auto":
+                raise Refused("CENTRAL_HUB_DOOR_ROUTES: model auto never passes (the hub resolves it across "
+                              "every group)")
+        headers = route.get("headers", [])
+        if not isinstance(headers, list):
+            raise Refused("CENTRAL_HUB_DOOR_ROUTES: a route's headers are not a list")
+        for name in headers:
+            if not isinstance(name, str) or not HEADER.fullmatch(name) or HEADER_REFUSED.fullmatch(name):
+                raise Refused("CENTRAL_HUB_DOOR_ROUTES: a route passes a header the door builds or refuses")
+        out[path] = {"models": dict(models), "headers": sorted(set(headers))}
+    return out
+
+
+# ---- the gate ---------------------------------------------------------------------
+
 def remote_management_on(node):
     if isinstance(node, dict):
         for key, value in node.items():
@@ -262,8 +533,9 @@ def client_keys(doc):
     return [key for key in (keys or []) if isinstance(key, str) and key.strip()]
 
 
-def gate(text):
+def gate(text, env=None):
     """Refuse a config the hub must not start on."""
+    env = os.environ if env is None else env
     doc = parse(text, "the config the hub would start on")
     if "MANAGEMENT_PASSWORD" in text:
         raise Refused("the config mentions MANAGEMENT_PASSWORD")
@@ -272,6 +544,10 @@ def gate(text):
     server = doc.get("server") if isinstance(doc.get("server"), dict) else {}
     if server.get("trusted-proxies") or doc.get("trusted-proxies"):
         raise Refused("the config trusts forwarded client-IP headers (trusted-proxies)")
+    if server.get("host") not in LOOPBACK:
+        raise Refused("the config's server.host is not loopback: only the door may listen beyond the machine")
+    if server.get("port") == door_port(env):
+        raise Refused("the config's server.port is the door's port")
     if not client_keys(doc):
         raise Refused("the config has no client key: the hub would serve every caller")
 
@@ -303,6 +579,10 @@ def refuse_other_sources(data_dir, env):
             raise Refused("%s is set; the hub would load its config from somewhere other than config.yaml" % name)
     if os.path.lexists(os.path.join(data_dir, ".env")):
         raise Refused("%s/.env exists; the hub would load it at its start, past these checks" % data_dir)
+    for name in RETIRED_SECRETS:
+        if env.get(name, "").strip():
+            raise Refused("%s is set; the outside group comes only from the enrollment on the volume "
+                          "(unset the secret: fly secrets unset)" % name)
 
 
 def unhashed_secret(doc):
@@ -312,27 +592,32 @@ def unhashed_secret(doc):
     return isinstance(secret, str) and secret.strip() != "" and not BCRYPT.fullmatch(secret)
 
 
-def first_boot(config_path, template_dir, auth_dir, env):
+def enrolled_block(data_dir, template_dir, env):
+    return outside_block(template_dir, env, read_record(data_dir))
+
+
+def first_boot(config_path, data_dir, template_dir, auth_dir, env):
     """Write the first config once, outside group included, checked in full first."""
     template = read(os.path.join(template_dir, "config.template.yaml"))
     text = render_first_boot(template, env.get("CENTRAL_HUB_MANAGEMENT_SECRET", "").strip(), auth_dir)
     try:
-        text = compose(text, parse(text, "the rendered config template"), outside_block(template_dir, env), env)
+        text = compose(text, parse(text, "the rendered config template"),
+                       enrolled_block(data_dir, template_dir, env), env)
     except (Refused, OSError) as err:
         log("outside group not applied: %s; first boot renders the config without it" % err)
-    gate(text)
+    gate(text, env)
     write_0600(config_path, text)
     log("first boot: rendered config.yaml (0600) from the template")
     if OWNED_KEY in parse(text, "the first config"):
         log("outside group written in the first config")
 
 
-def later_boot(config_path, template_dir, env):
-    """Rewrite the owned block when the secrets ask for it, keeping the saved file."""
+def later_boot(config_path, data_dir, template_dir, env):
+    """Rewrite the owned block when the enrollment asks for it, keeping the saved file."""
     current = read(config_path)
     current_doc = parse(current, "the saved config")
     try:
-        candidate = compose(current, current_doc, outside_block(template_dir, env), env)
+        candidate = compose(current, current_doc, enrolled_block(data_dir, template_dir, env), env)
     except (Refused, OSError) as err:
         log("outside group not applied: %s; starting on the previous config" % err)
         return
@@ -352,16 +637,18 @@ def later_boot(config_path, template_dir, env):
 
 def prepare(data_dir, template_dir, env):
     refuse_other_sources(data_dir, env)
+    door_port(env)
+    door_routes(env)
     config_path = os.path.join(data_dir, "config.yaml")
     auth_dir = os.path.join(data_dir, "auths")
     os.makedirs(auth_dir, mode=0o700, exist_ok=True)
 
     if os.path.exists(config_path):
-        later_boot(config_path, template_dir, env)
+        later_boot(config_path, data_dir, template_dir, env)
     else:
-        first_boot(config_path, template_dir, auth_dir, env)
+        first_boot(config_path, data_dir, template_dir, auth_dir, env)
 
-    gate(read(config_path))
+    gate(read(config_path), env)
     os.chmod(config_path, 0o600)
 
 

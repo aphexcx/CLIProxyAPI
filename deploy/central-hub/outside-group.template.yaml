@@ -1,8 +1,17 @@
+# The outside group in the Anthropic Messages format: the one block the
+# entrypoint owns when the enrollment on the volume (outside.json) names
+# "messages" (hubconfig.py). With CENTRAL_HUB_OUTSIDE_MODELS set it serves only
+# those models, behind the prefix; with it unset (`models: []`), the hub's own
+# Claude model names, behind the prefix. It is not marked `outside`: the hub
+# would then drop the endpoint's error events before the door could read
+# them, and the door, which ends every answer that carries one with its own
+# fixed event, would see a clean end (see README.md, "The door").
 api-keys:
   claude:
     - name: "outside"
       base-url: @OUTSIDE_BASE_URL@
       prefix: @OUTSIDE_PREFIX@
       priority: @OUTSIDE_PRIORITY@
+      models: @OUTSIDE_MODELS@
       keys:
         - api-key: @OUTSIDE_API_KEY@

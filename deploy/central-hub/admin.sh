@@ -3,14 +3,23 @@
 #   fly ssh console --app <app> -C '/opt/central-hub/admin.sh <command>'
 # It calls management on 127.0.0.1 with CENTRAL_HUB_MANAGEMENT_SECRET from the
 # machine's own environment, so the secret never travels on a command line.
+# Started as root (as fly ssh console is), it runs as the hub's user, so the
+# files it writes on the volume are the hub's.
 #
 # Commands:
+#   key-issue LABEL TOKENS GROUP...  issue a box key: its label, a monthly token cap on each
+#                    group and those groups only, in one management change; read all three back
+#                    and print the key once (hubadmin.py; GROUP "outside" is the enrolled group)
+#   key-revoke LABEL revoke the label's key and policy in one change (waits at most 5 s for
+#                    another change, then refuses plainly); an absent label succeeds
+#   key-status LABEL active, revoked or unavailable, and the label's month-to-date use
 #   key-count        print how many client keys the hub holds (the guard key counts)
-#   key-add          mint a 64-hex box key, append it (PATCH, never PUT), read back
-#                    that the count went up by one, and print the key once
-#   key-append       append the box key read from stdin (a key revoked and given back)
-#   key-delete       delete the box key read from stdin (DELETE ?value=); refuses
+#   key-delete       delete a key with no label, read from stdin (DELETE ?value=); refuses
 #                    when no other usable key would remain
+#   invite           open a 30-minute single-use enrollment link and print it once
+#   outside-status   whether an outside endpoint is enrolled, its format, and whether it serves
+#   outside-apply    put the enrolled outside group into the running hub
+#   outside-remove   remove the enrollment and its group
 #   get <path>       GET a management path, e.g. /v0/management/anthropic-auth-url
 #   post <path>      POST stdin as JSON to a management path
 #   put <path>       PUT stdin as JSON to a management path (a PUT replaces a whole list)
@@ -18,6 +27,10 @@
 #   delete <path>    DELETE a management path, its query included
 set -eu
 : "${CENTRAL_HUB_MANAGEMENT_SECRET:?the management secret is not in this environment}"
+if [ "$(id -u)" = 0 ] && [ -n "${CENTRAL_HUB_USER:-}" ]; then
+  exec setpriv --reuid="$CENTRAL_HUB_USER" --regid="$CENTRAL_HUB_USER" --init-groups -- sh "$0" "$@"
+fi
+here=$(cd "$(dirname "$0")" && pwd)
 base=http://127.0.0.1:8317
 
 call() {
@@ -32,27 +45,8 @@ case "${1:-}" in
   key-count)
     count
     ;;
-  key-add)
-    before=$(count)
-    key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
-    # PATCH {old, new} appends when old matches no key; a PUT would replace the list.
-    call -X PATCH -H 'Content-Type: application/json' \
-      -d "{\"old\":\"append-$key\",\"new\":\"$key\"}" "$base/v0/management/api-keys" >/dev/null
-    after=$(count)
-    if [ "$after" -ne $((before + 1)) ]; then
-      echo "key count went from $before to $after, not up by one" >&2
-      exit 1
-    fi
-    echo "key count $before -> $after" >&2
-    printf '%s\n' "$key"
-    ;;
-  key-append)
-    read -r key
-    [ -n "$key" ] || { echo "no key on stdin" >&2; exit 1; }
-    before=$(count)
-    call -X PATCH -H 'Content-Type: application/json' \
-      -d "{\"old\":\"append-$key\",\"new\":\"$key\"}" "$base/v0/management/api-keys" >/dev/null
-    echo "key count $before -> $(count)" >&2
+  key-issue | key-revoke | key-status | invite | outside-status | outside-apply | outside-remove)
+    exec python3 -I "$here/hubadmin.py" "$@"
     ;;
   key-delete)
     read -r key
@@ -92,7 +86,7 @@ print(len({k.strip() for k in keys if isinstance(k, str) and k.strip() and k.str
     call -X DELETE "$base${2:?path}"
     ;;
   *)
-    sed -n '2,19p' "$0" >&2
+    sed -n '2,30p' "$0" >&2
     exit 2
     ;;
 esac
