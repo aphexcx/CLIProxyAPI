@@ -52,8 +52,9 @@ def main(env):
         if not stopping:
             print("central-hub: the %s ended (status %s); stopping the rest so the machine restarts"
                   % (name, ended.returncode), flush=True)
-            stop(signal.SIGTERM, None)
+            # Marked first: the exit status is decided by what stopped the machine.
             stopping.append("ended")
+            stop(signal.SIGTERM, None)
     return 0 if stopping and stopping[0] in (signal.SIGTERM, signal.SIGINT) else 1
 
 
