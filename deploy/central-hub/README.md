@@ -255,8 +255,9 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v8/management/obs
   call finishes, per UTC month, per model; calls in flight can pass it, and a
   call whose upstream reports no usage is not counted). It reads all three
   back and only then prints the key, once. `outside` names the enrolled outside
-  group; any other group must be a seat group, `<provider>-oauth`. A label in
-  use is refused.
+  group at issue time (a later enrollment in another format is another group:
+  keys issued before it cannot reach it until issued again); any other group
+  must be a seat group, `<provider>-oauth`. A label in use is refused.
 - **`key-revoke LABEL`** removes the label's key and policy in one change
   (If-Match), and reads back that both are gone. An absent label succeeds
   while the key state reads consistent. The door refuses the key at once.
