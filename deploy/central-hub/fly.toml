@@ -17,7 +17,8 @@ primary_region = "CENTRAL_HUB_REGION"
   CENTRAL_HUB_PUBLIC_URL = "https://CENTRAL_HUB_APP.fly.dev"
 
 # One volume, mounted where the entrypoint keeps the config, the seats
-# (auths/), the error logs (logs/) and later the usage meter.
+# (auths/), the usage ledger and the enrollment. No error logs: the config
+# turns them off.
 [mounts]
   source = "central_hub_data"
   destination = "/data"

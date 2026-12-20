@@ -66,10 +66,14 @@ operator's hands, and two sources could disagree.
 
 ## What boot does
 
-On the volume: `/data/config.yaml` (0600), `/data/config.yaml.prev`,
-`/data/auths/` (the seats, the hub's `kv.db`, and `logs/`, where the hub keeps
-its error logs), `/data/outside.json` (the enrollment, 0600), and the door's
-`/data/door-access.log`, `/data/invitation.json` and `/data/admin.lock`.
+On the volume: `/data/config.yaml` (0600), `/data/config.yaml.prev` (never
+with an outside group in it), `/data/config.yaml.client-key-usage` (the hub's
+usage ledger), `/data/auths/` (the seats and the hub's `kv.db`),
+`/data/outside.json` (the enrollment, 0600), and the door's
+`/data/door-access.log`, `/data/invitation.json` and `/data/admin.lock`. No
+error logs: the config turns them off (`disable-error-logs: true`), because
+the hub forces one on any API error even with `request-log` off, and it keeps
+the prompt and the upstream address.
 
 - **First boot** (no `config.yaml`): render the template with the management
   secret, a random 64-hex **guard key** and the auth dir, add the outside group
@@ -83,18 +87,45 @@ its error logs), `/data/outside.json` (the enrollment, 0600), and the door's
   touches them. Boot owns one top-level block, `api-keys`, which on this hub
   holds only the outside group: it writes the block in the enrollment's format
   when `/data/outside.json` is there (a 0600 file of the hub's user) and
-  removes it when it is not. It manages the block only while `api-keys` holds
-  nothing but groups with the outside prefix in a v8 config, so it can never
-  remove anything it did not write. Each candidate is parsed and compared with
-  the saved file (equal outside `api-keys`) before it replaces it, and the saved
-  file is kept as `config.yaml.prev`, except while the saved file still holds
-  the management secret unhashed (the hub never started on it): then no copy
-  is kept, so no plaintext secret outlives the hub's first start. A candidate
-  that fails leaves the saved file in place; the hub starts on it and the log
-  says so.
+  removes it when it is not. Each candidate is parsed and compared with the
+  saved file (equal outside `api-keys`) before it replaces it, and the saved
+  file **without its outside group** is kept as `config.yaml.prev`, so a
+  replaced or removed address and key never outlive their group on the volume
+  (no copy at all while the saved file still holds the management secret
+  unhashed: the hub never started on it, and no plaintext secret outlives the
+  hub's first start).
+- **A later boot never starts on a previous outside group.** When the
+  enrollment cannot be applied (`outside.json` is not a 0600 file of the
+  hub's user or does not parse, or the outside settings do not pass:
+  `CENTRAL_HUB_OUTSIDE_MODELS` unset or invalid, the prefix, the priority, a
+  template that does not parse), boot **removes** the outside group, the hub
+  starts without it, and the log says `outside group not applied: <why>`. Boot
+  manages the block only while `api-keys` holds nothing but groups with the
+  outside prefix in a v8 config, so it can never remove anything it did not
+  write; when it holds anything else (a hand-added group, or the outside group
+  under another prefix after `CENTRAL_HUB_OUTSIDE_PREFIX` changed), boot
+  **refuses to start** and leaves the file as it is: it may neither remove nor
+  serve a group it cannot prove it wrote. To change the prefix, run
+  `admin.sh outside-remove` first (the group goes under the old prefix), then
+  deploy the new prefix and open a new invitation.
 - **The gate:** the hub does not start on a config that turns remote
   management on, trusts forwarded client-IP headers, mentions
-  `MANAGEMENT_PASSWORD`, has no client key, or listens anywhere but loopback.
+  `MANAGEMENT_PASSWORD`, has no client key, listens anywhere but loopback, or
+  leaves error logs on.
+- **The usage ledger** (`config.yaml.client-key-usage`, the hub's own meter):
+  the hub reads it once at its start, and a ledger it cannot read (not a
+  regular file, not JSON, another version, or rows it cannot decode) it sets
+  aside and counts from zero, so every cap would open again. While any client
+  key carries a monthly cap, boot refuses to start when the ledger is missing,
+  unreadable or of an unknown version, with one fixed line: `refusing to start
+  the hub: a client key carries a monthly cap and the usage ledger
+  (config.yaml.client-key-usage) is missing, unreadable or of an unknown
+  version ...`. While no key carries a cap, boot starts an empty ledger when
+  there is none, so once a cap exists a missing ledger is a lost one. Recovery
+  is explicit and by hand on the volume (a MAYOR step; the machine does not
+  start): put back a copy of the ledger, or, to let every capped key's month
+  count from zero again, write `{"version":1,"rows":[]}` in its place (0600,
+  the hub's user).
 
 **The guard key.** With an empty client-key list the hub authenticates no one
 and serves every caller (`sdk/access/manager.go` passes a request through when
@@ -126,21 +157,34 @@ The door listens on port 8080, the only port Fly forwards. For each request it:
   only on the outside format's own route (Responses on `/v1/responses`, Chat
   on `/v1/chat/completions`, Messages on `/v1/messages`), so the hub never
   translates an outside stream: a translation can turn an error event the
-  endpoint sends into a clean end before the door sees it;
+  endpoint sends into a clean end before the door sees it. What is an outside
+  model is read from the saved config's outside group (its prefix in any case,
+  and, where an unprefixed name could reach it, its model names), with
+  `CENTRAL_HUB_OUTSIDE_PREFIX` added, so a changed setting never turns the
+  saved group into an ordinary destination; the route must be the native one
+  of both the enrollment's format and the saved group's provider;
 - builds the hub request's headers itself (the bearer, the content type,
   `Accept`, and only the headers the route names), and rebuilds every event of
-  the answer: comments, keep-alives, `id` and `retry` lines are dropped, and a
-  data line passes as re-serialized JSON;
+  the answer: comments, keep-alives, `id` and `retry` lines are dropped, and
+  an event's data passes as re-serialized JSON. Each event is read whole (every
+  line up to the blank line that ends it) and checked before any of it is
+  forwarded, so a name or a field that comes last still counts;
 - ends the answer with one fixed error event when the stream carries an error
   event (`error`, `response.failed`, `response.error`), a name its data does not
-  bear out, data that is not JSON, an error member or a failed status, the
+  bear out, data that is not JSON, an error in the data at any depth (an
+  `error` member that is not null, an empty object or string included; a
+  `failed` or `error` status; an `error` finish reason), on `/v1/messages` any
+  event name or data type the Messages stream does not document
+  (`message_start`, `content_block_start`, `content_block_delta`,
+  `content_block_stop`, `message_delta`, `message_stop`, `ping`), the
   outside endpoint's address, host (in any case) or key in any string or key,
-  a line over 16 MB, or no terminal event (`response.completed`,
+  a line or an event over 16 MB, or no terminal event (`response.completed`,
   `response.incomplete` or `response.done` on Responses, `[DONE]` on Chat,
-  `message_stop` on Messages). Data of another type, or of none, passes without
-  a name and never counts as the end. A hub answer that is not a 200 stream
-  becomes `Inference unavailable` with its status, except the cap's own 429,
-  which keeps its words, its reset and `Retry-After`;
+  `message_stop` on Messages). On Responses and Chat, data of another type, or
+  of none, passes without a name and never counts as the end. The private
+  strings are checked one event at a time. A hub answer that is not a 200
+  stream becomes `Inference unavailable` with its status, except the cap's own
+  429, which keeps its words, its reset and `Retry-After`;
 - writes one access line to `/data/door-access.log` (0600, rotated at 5 MB):
   the time, a route word, the key's label, the door's status, the hub's status,
   bytes, milliseconds and two fixed words, `why` (the refusal's class) and `end`
@@ -168,11 +212,11 @@ that format's own provider, each its own credential group:
 | OpenAI Chat Completions | `api-keys.openai-compatibility`, named `outside` | `openai-compatible-outside-api-key` |
 | Anthropic Messages | `api-keys.claude`, named `outside` | `outside` |
 
-No other key ever shares the outside group: boot refuses to manage `api-keys`
-while it holds any group without the outside prefix, so no second Codex
-API-key group (which would join `codex-api-key`) can sit beside the outside
-one. The Responses and Chat groups are never retried by the hub on their own
-(`request-retry: 0`).
+No other key ever shares the outside group: boot refuses to start while
+`api-keys` holds any group without the outside prefix, so the hub never
+serves a second Codex API-key group (which would join `codex-api-key`) beside
+the outside one. The Responses and Chat groups are never retried by the hub
+on their own (`request-retry: 0`).
 
 **What does the prefix rule's job.** The same prefix rule holds in all three
 formats: the Codex and OpenAI-compatible groups take the same `prefix`, and
@@ -290,8 +334,16 @@ save (byte for byte), the outside block following the enrollment in each
 format, the retired secrets, the prefix, model and priority rules, a private
 enrollment file, a group boot did not write, the door's routes, a template
 that does not parse, the refusals of other config sources, and the gate. It
-also runs `admin.sh key-delete` against a curl stand-in. `door_test.go` runs
-`testtools/test_door.py`. Both skip when no such Python is found.
+drives one failed upstream call through the hub's request-logging middleware
+set up from the rendered config (no error log; with the switch off, one),
+checks that no file on the volume keeps a replaced or removed outside address
+or key, that a later boot never starts on a previous outside group (the
+enrollment removed with the prefix changed, a non-0600 enrollment, the model
+list unset, a group under another prefix), and that a capped key never
+starts on a ledger the hub's own meter cannot read (each fixture checked
+against that meter). It also runs `admin.sh key-delete` against a curl
+stand-in. `door_test.go` runs `testtools/test_door.py`. Both skip when no such
+Python is found.
 
 `test_door.py` talks to the door only over HTTP, against a fake hub, so the same
 cases run against `blind_door.py` (a door that forwards everything): with

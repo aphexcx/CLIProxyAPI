@@ -62,8 +62,10 @@ observability:
     debug: false
     # Application logs go to stdout (fly logs).
     logging-to-file: false
-    # Error logs are forced on an API error even with request-log off, and
-    # they keep the prompt and the upstream URL: keep few of them.
+    # No error log files: the hub forces one on an API error even with
+    # request-log off, and it keeps the prompt and the upstream address. Boot
+    # refuses a config that turns them back on.
+    disable-error-logs: true
     error-logs-max-files: 3
     request-log: false
   usage:

@@ -170,12 +170,21 @@ class DoorCase(unittest.IsolatedAsyncioTestCase):
             "CENTRAL_HUB_MANAGEMENT_SECRET": "test-management-secret",
             "CENTRAL_HUB_OUTSIDE_MODELS": "test-model", "CENTRAL_HUB_ENROLL_REFUSED_DOMAINS": "refused.invalid",
         }
+        await self.start_door()
+        self.session = ClientSession(auto_decompress=True)
+
+    async def start_door(self):
         settings = door.Settings(self.env)
         app = blind_door.make_app(settings) if UNDER_TEST == "blind" else door.make_app(settings)
         self.door_server = TestServer(app, host="127.0.0.1")
         await self.door_server.start_server()
         self.base = "http://127.0.0.1:%d" % self.door_server.port
-        self.session = ClientSession(auto_decompress=True)
+
+    async def restart_door(self, **env):
+        """Start the door again with these settings changed, as a redeploy would."""
+        await self.door_server.close()
+        self.env.update(env)
+        await self.start_door()
 
     async def asyncTearDown(self):
         await self.session.close()
@@ -373,6 +382,53 @@ class StreamTests(DoorCase):
         self.assertClean(text)
         self.assertEqual(self.last()["end"], "error-event")
 
+    async def test_every_error_shape_ends_with_the_fixed_error(self):
+        # One table over the three routes: each answer starts well, then carries an error in one of its shapes, then
+        # its route's clean terminal. Each must end with the fixed error, and its terminal must never be forwarded.
+        chunk = b'data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+        start = ev("message_start", message={"id": "m1", "role": "assistant"})
+        routes = {
+            "/v1/responses": ("test-model", [ev("response.created")], [ev("response.completed")],
+                              (b"response.completed",)),
+            "/v1/chat/completions": ("test-model", [chunk], [b"data: [DONE]\n\n"], (b"[DONE]",)),
+            "/v1/messages": ("claude-test", [start], [ev("message_stop")], (b"message_stop",)),
+        }
+        cases = {
+            "/v1/responses": {
+                "status error": [ev("response.completed", response={"status": "error"})],
+                "status failed on a non-error event": [ev("response.in_progress", response={"status": "failed"})],
+                "empty error object": [ev("response.output_text.delta", delta="x", error={})],
+                "empty error string": [ev("response.output_text.delta", delta="x", error="")],
+                "error name after the data": [b'data: {"type":"response.completed","response":{"status":"completed"}}'
+                                              b'\nevent: error\n\n'],
+            },
+            "/v1/chat/completions": {
+                "finish reason error": [b'data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},'
+                                        b'"finish_reason":"error"}]}\n\n'],
+                "empty error object": [b'data: {"object":"chat.completion.chunk","choices":[],"error":{}}\n\n'],
+                "status error": [b'data: {"object":"chat.completion.chunk","choices":[],"status":"error"}\n\n'],
+                "error name after done": [b"data: [DONE]\nevent: error\n\n"],
+            },
+            "/v1/messages": {
+                "overloaded_error event": [ev("overloaded_error", message="busy")],
+                "api_error event": [ev("api_error", message="boom")],
+                "an undocumented event": [ev("content_block_note", index=0)],
+                "an untyped event": [b'data: {"note":"plain"}\n\n'],
+                "empty error object": [ev("message_delta", delta={"stop_reason": None}, error={})],
+                "status error": [ev("message_delta", delta={"stop_reason": None}, status="error")],
+                "error name after the data": [b'data: {"type":"message_stop"}\nevent: error\n\n'],
+            },
+        }
+        for path, shapes in cases.items():
+            model, head, terminal, terminal_marks = routes[path]
+            for name, bad in shapes.items():
+                with self.subTest(route=path, shape=name):
+                    _, text, _ = await self.run_stream(head + bad + terminal, path=path, model=model)
+                    self.assertFixedEnd(text, messages=path == "/v1/messages")
+                    for mark in terminal_marks:
+                        self.assertNotIn(mark, text)
+                    self.assertNotEqual(self.last()["end"], "completed")
+
     async def test_caller_gone(self):
         self.hub.answer = (200, "text/event-stream", [ev("response.created")] + [0.2] +
                            [ev("response.output_text.delta", delta="x" * 1000)] * 50 + [ev("response.completed")],
@@ -483,6 +539,15 @@ class RefusalTests(DoorCase):
         with open(path, "w") as handle:
             json.dump({"shape": "chat", "base-url": SECRET_BASE, "api-key": SECRET_KEY}, handle)
         os.chmod(path, 0o600)
+        # Saved, the hub not serving it yet: the hub's saved group is still the Responses one.
+        status, _, _ = await self.post("/v1/chat/completions", model="outside-via-chat")
+        self.assertEqual((status, self.last()["why"]), (400, "route-format"))
+        await self.assertNothingReachedTheHub()
+        chat = dict(CONFIG, **{"api-keys": {"openai-compatibility": [
+            {"name": "outside", "base-url": SECRET_BASE, "prefix": "outside",
+             "api-key-entries": [{"api-key": SECRET_KEY}]}]}})
+        with open(os.path.join(self.data, "config.yaml"), "w") as handle:
+            json.dump(chat, handle)
         self.hub.answer = (200, "text/event-stream", [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"], None)
         status, _, _ = await self.post("/v1/chat/completions", model="outside-via-chat")
         self.assertEqual(status, 200)
@@ -491,6 +556,30 @@ class RefusalTests(DoorCase):
         os.unlink(path)
         status, _, _ = await self.post("/v1/chat/completions", model="outside-via-chat")
         self.assertEqual((status, self.last()["why"]), (400, "route-format"))
+
+    async def test_the_saved_group_decides_what_is_an_outside_model(self):
+        # A redeploy changed the outside prefix while the saved config still holds the group under its old one (boot
+        # refuses to start on that, and the door holds the line on its own too): the group's models stay outside
+        # models, in any spelling of the prefix, and pass only on the enrollment's own route.
+        routes = dict(ROUTES, **{"/v1/chat/completions": {"models": {
+            "outside-via-chat": "outside/test-model", "upper-via-chat": "OUTSIDE/test-model"}}})
+        await self.restart_door(CENTRAL_HUB_OUTSIDE_PREFIX="partner", CENTRAL_HUB_DOOR_ROUTES=json.dumps(routes))
+        self.hub.answer = (200, "text/event-stream", [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"], None)
+        for model in ("outside-via-chat", "upper-via-chat"):
+            status, _, _ = await self.post("/v1/chat/completions", model=model)
+            self.assertEqual((status, self.last()["why"]), (400, "route-format"), model)
+        await self.assertNothingReachedTheHub()
+        # Without the prefix's guard (force-model-prefix off), a name the group serves is outside unprefixed too.
+        config = dict(CONFIG, routing={"force-model-prefix": False})
+        config["api-keys"] = {"codex": [dict(CONFIG["api-keys"]["codex"][0],
+                                             models=[{"name": "test-model", "alias": "Test-Model"}])]}
+        with open(os.path.join(self.data, "config.yaml"), "w") as handle:
+            json.dump(config, handle)
+        routes["/v1/chat/completions"]["models"]["bare-via-chat"] = "test-model"
+        await self.restart_door(CENTRAL_HUB_DOOR_ROUTES=json.dumps(routes))
+        status, _, _ = await self.post("/v1/chat/completions", model="bare-via-chat")
+        self.assertEqual((status, self.last()["why"]), (400, "route-format"))
+        await self.assertNothingReachedTheHub()
 
     async def test_keys_without_a_label_and_a_cap_never_pass(self):
         status, _, _ = await self.post(key=GUARD_KEY)

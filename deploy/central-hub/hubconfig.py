@@ -15,13 +15,21 @@ entrypoint.sh runs this at every boot. It:
 3. at every later boot, manages the one top-level block it owns, `api-keys`
    (the outside group), from the enrollment on the volume (<data
    dir>/outside.json, written by the door's one-time enrollment page): written
-   in the enrollment's shape when it is there, removed when it is not. Every
-   candidate is parsed and compared with the saved file before it replaces
-   it, and the saved file is kept beside it as config.yaml.prev (never while
-   it still holds the management secret unhashed); a candidate that fails
-   leaves the saved file in place and the hub starts on it;
+   in the enrollment's shape when it is there, removed when it is not, and
+   removed too when the enrollment cannot be applied (the hub never starts on
+   a previous outside group). It refuses to start when `api-keys` holds a
+   group it cannot prove it wrote: it may neither remove that nor serve it.
+   Every candidate is parsed and compared with the saved file before it
+   replaces it, and the saved file, without its outside group, is kept beside
+   it as config.yaml.prev (never while it still holds the management secret
+   unhashed);
 4. refuses to let the hub start on a config that would open management to
-   remote callers, serve every caller, or listen anywhere but loopback.
+   remote callers, serve every caller, listen anywhere but loopback, or write
+   error logs (they keep prompts and the upstream address on the volume);
+5. refuses to let the hub start when a client key carries a monthly cap and
+   the hub's usage ledger is missing, unreadable or of an unknown version (the
+   hub would count every cap from zero), and starts an empty ledger while no
+   key carries a cap, so a missing ledger always means a lost one.
 
 It never touches client keys or seats, and it never prints a secret. The door
 (door.py) and the admin road (hubadmin.py) import it, so the enrollment's
@@ -99,6 +107,17 @@ HEADER_REFUSED = re.compile(r"(?i)(authorization|host|content-length|content-typ
                             r"via|x-real-ip|x-management-key|x-forwarded-.*|proxy-.*|x-api-key)")
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 DOOR_PORT_DEFAULT = 8080
+# The hub's usage ledger beside its config (sdk/cliproxy/service_lifecycle.go), in the one version it reads
+# (sdk/cliproxy/auth/client_key_meter.go). The hub sets aside a ledger it cannot read and counts from zero.
+METER_NAME = "config.yaml.client-key-usage"
+METER_VERSION = 1
+METER_EMPTY = '{"version":%d,"rows":[]}\n' % METER_VERSION
+METER_TEXT_FIELDS = ("key", "label", "group", "model", "day")
+METER_COUNT_FIELDS = ("requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                      "cost_reports")
+METER_REFUSED = ("a client key carries a monthly cap and the usage ledger (%s) is missing, unreadable or of an "
+                 "unknown version: the hub would count every cap from zero (README.md, \"The usage ledger\")"
+                 % METER_NAME)
 
 
 class Refused(Exception):
@@ -550,6 +569,88 @@ def gate(text, env=None):
         raise Refused("the config's server.port is the door's port")
     if not client_keys(doc):
         raise Refused("the config has no client key: the hub would serve every caller")
+    if not error_logs_off(doc):
+        raise Refused("the config leaves error logs on (observability.logs.disable-error-logs is not true): the hub "
+                      "would keep prompts and the upstream address on the volume")
+
+
+def error_logs_off(doc):
+    """True when the config turns the hub's error log files off (the v8 layout)."""
+    observability = doc.get("observability") if isinstance(doc.get("observability"), dict) else {}
+    logs = observability.get("logs") if isinstance(observability.get("logs"), dict) else {}
+    return logs.get("disable-error-logs") is True
+
+
+# ---- the usage ledger ----------------------------------------------------------------
+
+def cap_set(cap):
+    """True when a monthly cap entry caps something (the door admits only keys with one on every group)."""
+    if not isinstance(cap, dict):
+        return False
+    numbers = [cap.get("usd"), cap.get("tokens")] + list((cap.get("model-tokens") or {}).values())
+    return any(isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 for n in numbers)
+
+
+def capped(doc):
+    """True when a client key's policy carries a monthly cap."""
+    access = doc.get("access") if isinstance(doc.get("access"), dict) else {}
+    policies = access.get("api-key-policies") if isinstance(access.get("api-key-policies"), dict) else {}
+    for policy in policies.values():
+        caps = policy.get("monthly-caps") if isinstance(policy, dict) else None
+        if isinstance(caps, dict) and any(cap_set(cap) for cap in caps.values()):
+            return True
+    return False
+
+
+def ledger_readable(path):
+    """True when the hub would read the ledger at path as it is: a regular file, JSON, the version it reads, and
+    rows it can decode. Never raises."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return False
+            ledger = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(ledger, dict) or type(ledger.get("version")) is not int or ledger["version"] != METER_VERSION:
+        return False
+    rows = ledger.get("rows")
+    if rows is None:
+        return True
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if row is None:
+            continue
+        if not isinstance(row, dict):
+            return False
+        for name in METER_TEXT_FIELDS:
+            if row.get(name) is not None and not isinstance(row[name], str):
+                return False
+        for name in METER_COUNT_FIELDS:
+            value = row.get(name)
+            if value is not None and (type(value) is not int or not -(2 ** 63) <= value < 2 ** 63):
+                return False
+        cost = row.get("cost_usd")
+        if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float))):
+            return False
+    return True
+
+
+def check_ledger(data_dir, doc):
+    """Refuse a capped key a ledger the hub cannot read; start an empty one while no key carries a cap."""
+    path = os.path.join(data_dir, METER_NAME)
+    if capped(doc):
+        if not ledger_readable(path):
+            raise Refused(METER_REFUSED)
+        return
+    if not os.path.lexists(path):
+        write_0600(path, METER_EMPTY)
+        log("usage ledger started empty (no client key carries a cap yet)")
 
 
 def write_0600(path, text):
@@ -613,14 +714,21 @@ def first_boot(config_path, data_dir, template_dir, auth_dir, env):
 
 
 def later_boot(config_path, data_dir, template_dir, env):
-    """Rewrite the owned block when the enrollment asks for it, keeping the saved file."""
+    """Rewrite the owned block from the enrollment, keeping the saved file without it.
+
+    The hub never starts on a previous outside group: an enrollment that
+    cannot be applied removes the group, and a saved api-keys block this boot
+    cannot prove it wrote (or a removal that does not pass its checks) refuses
+    the start, leaving the file as it is.
+    """
     current = read(config_path)
     current_doc = parse(current, "the saved config")
+    check_owned(current_doc, env)
     try:
         candidate = compose(current, current_doc, enrolled_block(data_dir, template_dir, env), env)
     except (Refused, OSError) as err:
-        log("outside group not applied: %s; starting on the previous config" % err)
-        return
+        log("outside group not applied: %s; the hub starts without an outside group" % err)
+        candidate = compose(current, current_doc, None, env)
     if candidate == current:
         return
     state = "written" if OWNED_KEY in parse(candidate, "the new config") else "removed"
@@ -630,9 +738,11 @@ def later_boot(config_path, data_dir, template_dir, env):
         write_0600(config_path, candidate)
         log("outside group %s; no previous config kept (its management secret is not hashed yet)" % state)
         return
-    write_0600(config_path + ".prev", current)
+    # The copy never keeps the outside group: a replaced or removed address
+    # and key must not outlive their group on the volume.
+    write_0600(config_path + ".prev", strip_owned(current))
     write_0600(config_path, candidate)
-    log("outside group %s; the previous config is kept as config.yaml.prev" % state)
+    log("outside group %s; the previous config, without its outside group, is kept as config.yaml.prev" % state)
 
 
 def prepare(data_dir, template_dir, env):
@@ -648,8 +758,10 @@ def prepare(data_dir, template_dir, env):
     else:
         first_boot(config_path, data_dir, template_dir, auth_dir, env)
 
-    gate(read(config_path), env)
+    text = read(config_path)
+    gate(text, env)
     os.chmod(config_path, 0o600)
+    check_ledger(data_dir, parse(text, "the config the hub would start on"))
 
 
 def main(argv):

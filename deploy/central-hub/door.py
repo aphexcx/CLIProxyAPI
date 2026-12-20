@@ -44,13 +44,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The hub's own terminal sets (sdk/api/handlers/openai/openai_responses_handlers.go).
 ERROR_EVENTS = ("error", "response.failed", "response.error")
 RESPONSES_EVENT = re.compile(r"response\.[a-z0-9_.]{1,80}")
-MESSAGES_EVENT = re.compile(r"[a-z][a-z0-9_]{0,40}")
+# The Messages stream's documented events, but for its error event: any other name, or data of any other type, on
+# /v1/messages ends the answer (an off-spec error such as overloaded_error never passes as a clean event).
+MESSAGES_EVENTS = ("message_start", "content_block_start", "content_block_delta", "content_block_stop",
+                   "message_delta", "message_stop", "ping")
 NAME = re.compile(r"[a-z][a-z0-9_.]{0,80}")
 # Each outside format's own route. A request for an outside model passes only on
 # it: the hub then relays the outside endpoint's stream without translating it,
 # so every event the endpoint sends reaches this door's end-of-stream check (a
 # translation can turn an error event the endpoint sends into a clean end).
 NATIVE_ROUTE = {"responses": "/v1/responses", "chat": "/v1/chat/completions", "messages": "/v1/messages"}
+# The same, by the provider each format is written in (hubconfig.SHAPES).
+PROVIDER_ROUTE = {shape["provider"]: NATIVE_ROUTE[name] for name, shape in hubconfig.SHAPES.items()}
 # What ends an answer cleanly on each route.
 COMPLETE = {
     "/v1/responses": ("response.completed", "response.incomplete", "response.done"),
@@ -142,13 +147,6 @@ def yaml_load(text):
     return hubconfig.yaml.load(text, Loader=loader)
 
 
-def cap_set(cap):
-    if not isinstance(cap, dict):
-        return False
-    numbers = [cap.get("usd"), cap.get("tokens")] + list((cap.get("model-tokens") or {}).values())
-    return any(isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 for n in numbers)
-
-
 def admit(doc, token):
     """The key's label, or (None, status, word): only a listed key with a label and a cap on each of its groups passes."""
     access = doc.get("access") if isinstance(doc.get("access"), dict) else {}
@@ -164,9 +162,45 @@ def admit(doc, token):
     if not isinstance(label, str) or not LABEL.fullmatch(label) or not isinstance(groups, list) or not groups:
         return None, 403, "key-policy"
     for group in groups:
-        if not isinstance(group, str) or not cap_set(caps.get(group.strip().lower())):
+        if not isinstance(group, str) or not hubconfig.cap_set(caps.get(group.strip().lower())):
             return None, 403, "key-policy"
     return label, 200, None
+
+
+def outside_route(doc, record, env_prefix, target, path):
+    """True when target (a name the hub serves) is not an outside model, or is one that may pass on path.
+
+    What is outside is read from the saved config's outside groups (api-keys, the block boot owns), as the hub
+    matches names (prefixes in any case), with the environment's prefix added: a changed setting never turns the
+    saved group into an ordinary destination. An outside model passes only on the native route of both the
+    enrollment's format and every saved outside group's provider.
+    """
+    owned = doc.get("api-keys") if isinstance(doc.get("api-keys"), dict) else {}
+    prefixes, models, routes, unprefixed = {env_prefix.lower()}, set(), set(), False
+    for provider, groups in owned.items():
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            routes.add(PROVIDER_ROUTE.get(provider))
+            prefix = group.get("prefix")
+            if isinstance(prefix, str) and prefix.strip().strip("/"):
+                prefixes.add(prefix.strip().strip("/").lower())
+            else:
+                unprefixed = True
+            for model in group.get("models") or []:
+                for field in ("name", "alias"):
+                    if isinstance(model, dict) and isinstance(model.get(field), str):
+                        models.add(model[field].strip().lower())
+    head, _, base = target.rpartition("/")
+    routing = doc.get("routing") if isinstance(doc.get("routing"), dict) else {}
+    if head:
+        outside = head.lower() in prefixes
+    else:
+        # Unprefixed names reach a prefixed group only without force-model-prefix.
+        outside = base.lower() in models and (unprefixed or routing.get("force-model-prefix") is not True)
+    if not outside:
+        return True
+    return record is not None and NATIVE_ROUTE[record["shape"]] == path and routes <= {path}
 
 
 def private_strings(doc, record):
@@ -210,10 +244,14 @@ def holds_private(text, private):
 
 
 def check(data, private):
-    """False when the data carries an error, a failed status or a private string, at any depth."""
+    """False when the data carries an error or a private string, at any depth.
+
+    An error is any error member that is not null (an empty object or string included), an error type, a failed
+    or error status, or an error finish reason.
+    """
     if isinstance(data, dict):
-        if data.get("error") or data.get("type") in ("error", "response.failed", "response.error") \
-                or data.get("status") == "failed":
+        if data.get("error") is not None or data.get("type") in ("error", "response.failed", "response.error") \
+                or data.get("status") in ("failed", "error") or data.get("finish_reason") == "error":
             return False
         return all(check(k, private) and check(v, private) for k, v in data.items())
     if isinstance(data, list):
@@ -280,35 +318,50 @@ class Lines:
 
 
 class Relay:
-    """One answer stream. Each event is rebuilt; an error event, a name the data does not bear out, an error
-    or failed status in the data, a private string, or an end with no terminal event ends the answer with the
-    one fixed error event (cp-tbnf F2(a))."""
+    """One answer stream, read one complete event at a time: every line up to the blank line that ends it is
+    checked before any of it is forwarded, so a name or a field that comes last still counts. Each event is
+    rebuilt; an error event, a name the data does not bear out (or, on /v1/messages, one the Messages stream does
+    not document), an error in the data (check), a private string, or an end with no terminal event ends the
+    answer with the one fixed error event (cp-tbnf F2(a))."""
 
     def __init__(self, route, private):
         self.route, self.private = route, private
-        self.name, self.done = None, False
+        self.names, self.data, self.size, self.done = [], [], 0, False
 
     def feed(self, raw):
+        """Take one line; return the rebuilt event when the line ends one, else b""."""
         line = raw.rstrip(b"\r")
         if not line.strip():
-            self.name = None
-            return b""
+            return self.dispatch()
+        self.size += len(line)
+        if self.size > MAX_LINE:
+            raise Refused("shape")
         if line.startswith(b"event:"):
             try:
-                name = line[6:].strip().decode("ascii")
+                self.names.append(line[6:].strip().decode("ascii"))
             except UnicodeDecodeError:
                 raise Refused("event")
-            if name in ERROR_EVENTS:
-                raise Refused("error-event")
-            if self.name is not None or not NAME.fullmatch(name):
-                raise Refused("event")
-            self.name = name
+        elif line.startswith(b"data:"):
+            self.data.append(line[5:].strip())
+        # Comments, keep-alives, id and retry: nothing passes.
+        return b""
+
+    def dispatch(self):
+        """Check the event read so far as a whole and return it rebuilt (b"" for an event with no data)."""
+        names, data = self.names, self.data
+        self.names, self.data, self.size = [], [], 0
+        if any(name in ERROR_EVENTS for name in names):
+            raise Refused("error-event")
+        if len(names) > 1 or (names and not NAME.fullmatch(names[0])):
+            raise Refused("event")
+        name = names[0] if names else None
+        if self.route == "/v1/messages" and name is not None and name not in MESSAGES_EVENTS:
+            raise Refused("event")
+        if not data:
             return b""
-        if not line.startswith(b"data:"):
-            return b""  # comments, keep-alives, id and retry: nothing passes
-        item = line[5:].strip()
+        item = b"\n".join(data)
         if item == b"[DONE]":
-            if self.name is not None:
+            if name is not None:
                 raise Refused("event")
             if self.route == "/v1/chat/completions":
                 self.done = True
@@ -322,20 +375,25 @@ class Relay:
         if not check(obj, self.private):
             raise Refused(reason(obj) or ("error" if not check(obj, ((), ())) else "private"))
         kind = obj.get("type")
-        if self.name is not None and kind != self.name:
+        if name is not None and kind != name:
+            raise Refused("event")
+        if self.route == "/v1/messages" and kind not in MESSAGES_EVENTS:
             raise Refused("event")
         prefix = b""
-        pattern = RESPONSES_EVENT if self.route == "/v1/responses" else \
-            MESSAGES_EVENT if self.route == "/v1/messages" else None
-        if pattern is not None and isinstance(kind, str) and pattern.fullmatch(kind):
+        if self.route == "/v1/messages" or (self.route == "/v1/responses" and isinstance(kind, str)
+                                            and RESPONSES_EVENT.fullmatch(kind)):
             if kind in COMPLETE[self.route]:
                 self.done = True
             prefix = b"event: " + kind.encode() + b"\n"
         return prefix + b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n"
 
     def end(self):
+        """The stream has ended: an event it left without its blank line is complete now. Return that event
+        rebuilt (b"" when there is none), or refuse an answer with no terminal event."""
+        block = self.dispatch()
         if not self.done:
             raise Refused("cut")
+        return block
 
 
 async def head(stream, limit=65536):
@@ -391,7 +449,7 @@ class Door:
             return fail(400, "Model not served")
         body["model"] = route["models"][model]
         record = self.record.get()
-        if body["model"].startswith(self.s.prefix + "/") and (record is None or NATIVE_ROUTE[record["shape"]] != path):
+        if not outside_route(doc, record, self.s.prefix, body["model"], path):
             note["why"] = "route-format"
             return fail(400, "Model not served on this route")
         private = private_strings(doc, record)
@@ -437,7 +495,9 @@ class Door:
                         block = relay.feed(line)
                         if block:
                             await send(block)
-                    relay.end()
+                    block = relay.end()
+                    if block:
+                        await send(block)
                     note["end"] = "completed"
                 except asyncio.CancelledError:
                     # The server cancels the handler when the caller goes away.

@@ -24,7 +24,7 @@ def main(env):
     hub_bin = env.get("CENTRAL_HUB_BIN", "/usr/local/bin/cli-proxy-api")
     python = env.get("CENTRAL_HUB_PYTHON", sys.executable or "python3")
     hub_env = {k: v for k, v in env.items() if k not in HUB_UNSET}
-    # The hub keeps its error logs on the volume (auths/logs when ./logs is absent).
+    # The hub writes no error logs (the config turns them off; boot refuses one that does not).
     hub = subprocess.Popen([hub_bin, "-config", os.path.join(data_dir, "config.yaml")], cwd=data_dir, env=hub_env)
     door = subprocess.Popen([python, "-I", os.path.join(template_dir, "door.py")], cwd=data_dir, env=dict(env))
     children = {hub.pid: ("hub", hub), door.pid: ("door", door)}

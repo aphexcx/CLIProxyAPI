@@ -5,6 +5,9 @@ package centralhub
 
 import (
 	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +15,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const testManagementSecret = "test-management-secret"
@@ -203,8 +210,8 @@ func TestFirstBootRendersConfigWithMode0600(t *testing.T) {
 	if !cfg.ForceModelPrefix {
 		t.Fatal("force-model-prefix is off")
 	}
-	if cfg.ErrorLogsMaxFiles <= 0 || cfg.ErrorLogsMaxFiles > 5 {
-		t.Fatalf("error-logs-max-files = %d, want a small positive number", cfg.ErrorLogsMaxFiles)
+	if !cfg.DisableErrorLogs {
+		t.Fatal("error logs are on: the hub would write the prompt and the upstream address to the volume on an API error")
 	}
 	if !cfg.UsageStatisticsEnabled {
 		t.Fatal("usage statistics are off")
@@ -491,7 +498,11 @@ func TestBootNeverRemovesAGroupItDidNotWrite(t *testing.T) {
 	b.hubSave(cfg)
 	before := b.read()
 	b.unenroll()
-	out := b.mustRun()
+	// Boot can neither remove the group nor start on it: it refuses to start.
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("boot started a hub whose api-keys holds a group it did not write:\n%s", out)
+	}
 	if after := b.read(); !bytes.Equal(before, after) {
 		t.Fatalf("boot changed a config whose api-keys holds a group it did not write:\n%s", after)
 	}
@@ -563,8 +574,8 @@ func TestUnparsableTemplateLeavesThePreviousFile(t *testing.T) {
 	if after := b.read(); !bytes.Equal(before, after) {
 		t.Fatalf("a candidate that does not parse replaced the config:\n%s", after)
 	}
-	if !strings.Contains(out, "previous config") {
-		t.Fatalf("the log does not say it starts on the previous config:\n%s", out)
+	if !strings.Contains(out, "outside group not applied") || !strings.Contains(out, "without an outside group") {
+		t.Fatalf("the log does not say the hub starts without an outside group:\n%s", out)
 	}
 }
 
@@ -878,4 +889,265 @@ func TestAdminKeyDeleteRefusesWhenNoOtherKeyWouldRemain(t *testing.T) {
 	if errRun != nil || mutations != "mutation\n" {
 		t.Fatalf("key-delete with another key left: err %v, mutations %q\n%s", errRun, mutations, out)
 	}
+}
+
+// errorLogsAfterOneUpstreamError sends one call through the hub's
+// request-logging middleware, set up as the hub's server sets it up from these
+// three settings, and answers it as a failed upstream call (the body names the
+// outside address and key, the request holds a prompt). It returns the error
+// log files left behind.
+func errorLogsAfterOneUpstreamError(t *testing.T, requestLog bool, maxFiles int, disabled bool) []string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	logsDir := t.TempDir()
+	requestLogger := logging.NewFileRequestLogger(requestLog, logsDir, "", maxFiles)
+	requestLogger.SetErrorLogsDisabled(disabled)
+	router := gin.New()
+	router.Use(middleware.RequestLoggingMiddleware(requestLogger))
+	router.POST("/v1/messages", func(c *gin.Context) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": "upstream " + testOutsideURL + " refused " + testOutsideKey1}})
+	})
+	body := `{"model":"outside/test-model","stream":true,"messages":[{"role":"user","content":"a private prompt"}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(httptest.NewRecorder(), request)
+	found, errGlob := filepath.Glob(filepath.Join(logsDir, "error-*.log"))
+	if errGlob != nil {
+		t.Fatalf("glob: %v", errGlob)
+	}
+	return found
+}
+
+func TestRenderedConfigWritesNoErrorLog(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	cfg := b.load()
+	// The control: with error logs on, the hub forces one on an API error even
+	// with request-log off, prompt and address included.
+	if n := len(errorLogsAfterOneUpstreamError(t, cfg.RequestLog, cfg.ErrorLogsMaxFiles, false)); n == 0 {
+		t.Fatal("control: with error logs on, the middleware wrote no error log (this test would prove nothing)")
+	}
+	if found := errorLogsAfterOneUpstreamError(t, cfg.RequestLog, cfg.ErrorLogsMaxFiles, cfg.DisableErrorLogs); len(found) != 0 {
+		t.Fatalf("the rendered config lets the hub write error logs: %v", found)
+	}
+}
+
+func TestBootRefusesErrorLogsTurnedOn(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	b.hubSave(b.hubStart())
+	// The hub's own save keeps the switch; a hand edit turns it off.
+	on := bytes.Replace(b.read(), []byte("disable-error-logs: true"), []byte("disable-error-logs: false"), 1)
+	if bytes.Equal(on, b.read()) {
+		t.Fatalf("the saved config does not hold the switch:\n%s", b.read())
+	}
+	if errWrite := os.WriteFile(b.configPath(), on, 0o600); errWrite != nil {
+		t.Fatalf("write config: %v", errWrite)
+	}
+	if b.load().DisableErrorLogs {
+		t.Fatal("the hand edit did not turn error logs on")
+	}
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("entrypoint succeeded on a config with error logs on:\n%s", out)
+	}
+	if !strings.Contains(out, "error logs") {
+		t.Fatalf("the refusal does not name the error logs:\n%s", out)
+	}
+}
+
+func TestNoFileOnTheVolumeKeepsAReplacedOrRemovedOutsideValue(t *testing.T) {
+	b := newBoot(t)
+	b.enroll("messages", testOutsideKey1)
+	b.mustRun()
+	// The hub has started (its secret is hashed), so later boots keep a previous config.
+	b.hubSave(b.hubStart())
+
+	b.enroll("messages", testOutsideKey2)
+	b.mustRun()
+	if _, errStat := os.Stat(b.configPath() + ".prev"); errStat != nil {
+		t.Fatalf("no previous config kept beside the new one: %v", errStat)
+	}
+	if found := filesHolding(t, b.dataDir, testOutsideKey1); len(found) != 0 {
+		t.Fatalf("the replaced outside key is left on the volume: %v", found)
+	}
+
+	b.unenroll()
+	b.mustRun()
+	for _, value := range []string{testOutsideKey2, strings.TrimPrefix(testOutsideURL, "https://")} {
+		if found := filesHolding(t, b.dataDir, value); len(found) != 0 {
+			t.Fatalf("the removed outside group's %q is left on the volume: %v", value, found)
+		}
+	}
+}
+
+func TestLaterBootNeverStartsOnAStaleOutsideGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// unowned: the saved group is one boot cannot prove it wrote, so it
+		// must neither remove it nor start on it.
+		unowned bool
+		change  func(b *boot)
+	}{
+		{name: "the enrollment removed and the prefix changed", unowned: true, change: func(b *boot) {
+			b.unenroll()
+			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = "partner"
+		}},
+		{name: "the enrollment readable by others", change: func(b *boot) {
+			if errChmod := os.Chmod(filepath.Join(b.dataDir, "outside.json"), 0o644); errChmod != nil {
+				b.t.Fatalf("chmod: %v", errChmod)
+			}
+		}},
+		{name: "the model list unset", change: func(b *boot) {
+			delete(b.env, "CENTRAL_HUB_OUTSIDE_MODELS")
+		}},
+		{name: "a group without the outside prefix", unowned: true, change: func(b *boot) {
+			cfg := b.hubStart()
+			cfg.CodexKey[0].Prefix = "partner"
+			b.hubSave(cfg)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll("responses", testOutsideKey1)
+			b.mustRun()
+			b.hubSave(b.hubStart())
+			tc.change(b)
+			before := b.read()
+			out, errRun := b.run()
+			if tc.unowned {
+				if errRun == nil {
+					t.Fatalf("boot started a hub on a group it cannot prove it wrote:\n%s", out)
+				}
+				if after := b.read(); !bytes.Equal(before, after) {
+					t.Fatalf("boot changed a config whose group it cannot prove it wrote:\n%s", after)
+				}
+				return
+			}
+			if errRun != nil {
+				t.Fatalf("boot refused to start where it can remove the group it wrote: %v\n%s", errRun, out)
+			}
+			if n := len(b.load().CodexKey); n != 0 || bytes.Contains(b.read(), []byte(testOutsideKey1)) {
+				t.Fatalf("the hub would start on the previous outside group (%d codex entries):\n%s", n, out)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("the log does not say the outside group was not applied:\n%s", out)
+			}
+		})
+	}
+}
+
+// The one line boot prints when it refuses capped keys a ledger it cannot trust.
+const ledgerRefusal = "a client key carries a monthly cap and the usage ledger (config.yaml.client-key-usage) " +
+	"is missing, unreadable or of an unknown version"
+
+func (b *boot) ledgerPath() string { return b.configPath() + ".client-key-usage" }
+
+// capKey adds a box key with a one-token monthly cap through the hub's own
+// save, as admin.sh key-issue does through management.
+func (b *boot) capKey() {
+	b.t.Helper()
+	cfg := b.hubStart()
+	key := strings.Repeat("ab", 24)
+	cfg.APIKeys = append(cfg.APIKeys, key)
+	cfg.APIKeyPolicies = map[string]config.APIKeyPolicy{key: {Label: "box-one", AllowedGroups: []string{"claude-oauth"},
+		MonthlyCaps: map[string]config.MonthlyCap{"claude-oauth": {Tokens: 1}}}}
+	b.hubSave(cfg)
+}
+
+// hubSetsLedgerAside starts and stops the hub's own meter on a copy of the
+// ledger at path and reports whether the meter could not read it (it moves an
+// unreadable ledger aside and counts from zero).
+func hubSetsLedgerAside(t *testing.T, path string) bool {
+	t.Helper()
+	dir := t.TempDir()
+	copyPath := filepath.Join(dir, "config.yaml.client-key-usage")
+	if info, errStat := os.Stat(path); errStat == nil && info.IsDir() {
+		if errMkdir := os.Mkdir(copyPath, 0o700); errMkdir != nil {
+			t.Fatalf("mkdir: %v", errMkdir)
+		}
+	} else if data, errRead := os.ReadFile(path); errRead == nil {
+		if errWrite := os.WriteFile(copyPath, data, 0o600); errWrite != nil {
+			t.Fatalf("copy ledger: %v", errWrite)
+		}
+	}
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.StartClientKeyMeter(context.Background(), copyPath)
+	manager.StopClientKeyMeter()
+	aside, errGlob := filepath.Glob(copyPath + ".unreadable-*")
+	if errGlob != nil {
+		t.Fatalf("glob: %v", errGlob)
+	}
+	return len(aside) > 0
+}
+
+func TestCappedKeysNeverStartOnALedgerTheHubCannotRead(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"missing": os.Remove,
+		"not JSON": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[`), 0o600)
+		},
+		"an unknown version": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":2,"rows":[]}`), 0o600)
+		},
+		"a row the hub cannot decode": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","requests":"many"}]}`), 0o600)
+		},
+		"not a file": func(path string) error {
+			if errRemove := os.Remove(path); errRemove != nil {
+				return errRemove
+			}
+			return os.Mkdir(path, 0o700)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.mustRun()
+			b.capKey()
+			ledger := `{"version":1,"rows":[{"key":"k","label":"box-one","group":"claude-oauth","model":"m",` +
+				`"day":"2026-12-20","requests":1,"input_tokens":1}]}`
+			if errWrite := os.WriteFile(b.ledgerPath(), []byte(ledger), 0o600); errWrite != nil {
+				t.Fatalf("write ledger: %v", errWrite)
+			}
+			if hubSetsLedgerAside(t, b.ledgerPath()) {
+				t.Fatal("control: the hub's meter could not read the good ledger")
+			}
+			b.mustRun()
+			if errDamage := damage(b.ledgerPath()); errDamage != nil {
+				t.Fatalf("damage the ledger: %v", errDamage)
+			}
+			if name != "missing" && !hubSetsLedgerAside(t, b.ledgerPath()) {
+				t.Fatal("control: the hub's meter reads this ledger (the fixture is not damaged for the hub)")
+			}
+			out, errRun := b.run()
+			if errRun == nil {
+				t.Fatalf("boot started a hub whose capped key has a ledger it cannot read (%s): the cap would reopen\n%s",
+					name, out)
+			}
+			if !strings.Contains(out, ledgerRefusal) || strings.Count(out, "\n") != 1 {
+				t.Fatalf("the refusal is not the one fixed line:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestACappedKeyNeverUsedStartsOnTheLedgerBootStarted(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	// No key carries a cap yet: the first boot starts an empty ledger, which
+	// the hub's own meter reads.
+	if _, errStat := os.Stat(b.ledgerPath()); errStat != nil {
+		t.Fatalf("first boot started no usage ledger: %v", errStat)
+	}
+	if info, _ := os.Stat(b.ledgerPath()); info.Mode().Perm() != 0o600 {
+		t.Fatalf("ledger mode = %o, want 600", info.Mode().Perm())
+	}
+	if hubSetsLedgerAside(t, b.ledgerPath()) {
+		t.Fatal("the hub's meter cannot read the ledger boot started")
+	}
+	// A key issued with a cap and never used: the hub has saved nothing yet,
+	// and the next boot still starts.
+	b.capKey()
+	b.mustRun()
 }
