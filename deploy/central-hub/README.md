@@ -238,21 +238,34 @@ The door listens on port 8080, the only port Fly forwards. For each request it:
   event name or data type the Messages stream does not document
   (`message_start`, `content_block_start`, `content_block_delta`,
   `content_block_stop`, `message_delta`, `message_stop`, `ping`), the
-  outside endpoint's address, host (in any case) or key in any string or key,
-  or in the text a box joins from the deltas of one channel across events (an
-  event type and the path of a string under its `delta`), a line or an event
-  over 16 MB, a `[DONE]` on Responses or Messages, or no terminal event
+  outside endpoint's host (in any case; it stands for the whole address) or
+  key in any string or key, or in the text a box joins across events in one
+  channel (below), a line or an event over 16 MB, a `[DONE]` on Responses or Messages, or no terminal event
   (`response.completed`, `response.incomplete` or `response.done` on
   Responses, `[DONE]` after a finish reason on Chat, `message_stop` on
   Messages; the hub writes Chat's `[DONE]` itself when an endpoint's stream
   ends without one, cut or not). On Responses and Chat, data of another type,
-  or of none, passes without a name and never counts as the end. A channel
-  whose text ends with the start of a private string (at least four of its
-  characters) holds back its event and every one after it until the next
-  piece shows it is not one: then they pass together; if it is, none of them
-  passes. A hub answer that is not a 200 stream becomes `Inference
-  unavailable` with its status, except the cap's own 429, which keeps its
-  words, its reset and `Retry-After`;
+  or of none, passes without a name and never counts as the end. A hub
+  answer that is not a 200 stream becomes `Inference unavailable` with its
+  status, except the cap's own 429, which keeps its words, its reset and
+  `Retry-After`;
+- follows the text a box's client joins, channel by channel: a channel is the
+  event's own position (a Messages block's `index`; a Responses item's
+  `output_index`, and its item id, then a part's `content_index` or
+  `summary_index`; a Chat choice's `index` and each tool call's `index`, read
+  from the object, never from its place in a list) and the member joined there.
+  A block's, part's or item's start member begins its channel (a
+  `content_block_start`'s text or thinking, a `content_part.added` or
+  `output_item.added` part's text, a function call's arguments), each delta
+  extends it, and its end retires it (`content_block_stop`; a Responses
+  `.done` event; a choice's finish reason). An open channel whose text ends
+  with the start of the host or the key (at least four of its characters)
+  holds back its event and every one after it until the next piece shows it
+  is not one: then they pass together; if it is, none of them passes, and the
+  answer ends with the fixed error. A channel that has ended never holds
+  anything back. What the door keeps across all channels is bounded (16 MB,
+  each channel counted at 64 characters beside its text); past it, and past
+  16 MB held back, the answer ends with the fixed error;
 - writes one access line to `/data/door-access.log` (0600, rotated at 5 MB):
   the time, a route word, the key's label, the door's status, the hub's status,
   bytes, milliseconds and two fixed words, `why` (the refusal's class) and `end`

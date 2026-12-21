@@ -156,6 +156,7 @@ class FakeHub:
         self.owned = {}
         self.put_status = 200
         self.left = asyncio.Event()  # set when the door leaves a call the hub holds ("HANG")
+        self.gate = asyncio.Event()  # a scripted answer waits here ("GATE") until the test sets it
 
     async def hang(self):
         """Hold the call until the caller (the door) goes away."""
@@ -190,6 +191,9 @@ class FakeHub:
                 return out
             if chunk == "HANG":
                 await self.hang()
+            if chunk == "GATE":
+                await self.gate.wait()
+                continue
             if isinstance(chunk, float):
                 await asyncio.sleep(chunk)
                 continue
@@ -639,6 +643,211 @@ class StreamTests(DoorCase):
                 self.assertEqual(self.last()["end"], "completed", text[-300:])
                 for part in (b"see outsi", b"ders here", b" and sk-o", b"k then"):
                     self.assertIn(part, text)
+
+    @staticmethod
+    def chat_choices(*choices):
+        return b"data: " + json.dumps({"object": "chat.completion.chunk", "choices": list(choices)}).encode() + b"\n\n"
+
+    def joined_splits(self):
+        """F2: the read's split probes and their kin, by route: (path, model, chunks for a first and a second
+        part). A box's client joins the two parts in each (a text member outside a delta, then a delta; or a
+        channel keyed by the event's own position, past another channel or a shifted list position)."""
+        start = ev("message_start", message={"id": "m1", "role": "assistant", "content": []})
+        stop = [ev("message_stop")]
+        created, completed = [ev("response.created", response={"id": "r1", "output": []})], [ev("response.completed")]
+        chat_end = [self.chat_choices({"index": 0, "delta": {}, "finish_reason": "stop"}), b"data: [DONE]\n\n"]
+        # Each answer starts with an event that passes, so the refusal comes as the fixed error event.
+        chat_start = [self.chat_choices({"index": 0, "delta": {"role": "assistant"}})]
+
+        def text(i, s):
+            return ev("content_block_delta", index=i, delta={"type": "text_delta", "text": s})
+
+        def out(s, oi=0, ci=0, item="i1"):
+            return ev("response.output_text.delta", item_id=item, output_index=oi, content_index=ci, delta=s)
+
+        def tool(*calls):
+            return self.chat_choices({"index": 0, "delta": {"tool_calls": list(calls)}})
+
+        return {
+            "messages block start's text": lambda a, b: ("/v1/messages", "claude-test", [
+                start, ev("content_block_start", index=0, content_block={"type": "text", "text": a}),
+                text(0, b)] + stop),
+            "messages block start's thinking": lambda a, b: ("/v1/messages", "claude-test", [
+                start, ev("content_block_start", index=0, content_block={"type": "thinking", "thinking": a}),
+                ev("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": b})] + stop),
+            "messages message start's content": lambda a, b: ("/v1/messages", "claude-test", [
+                ev("ping"), ev("message_start", message={"id": "m1", "role": "assistant",
+                                             "content": [{"type": "text", "text": a}]}), text(0, b)] + stop),
+            "messages interleaved blocks": lambda a, b: ("/v1/messages", "claude-test", [
+                start, ev("content_block_start", index=0, content_block={"type": "text", "text": ""}),
+                ev("content_block_start", index=1, content_block={"type": "text", "text": ""}),
+                text(0, a), text(1, "another block"), text(0, b)] + stop),
+            "responses content part's text": lambda a, b: ("/v1/responses", "test-model", created + [
+                ev("response.output_item.added", output_index=0, item={"id": "i1", "type": "message", "content": []}),
+                ev("response.content_part.added", item_id="i1", output_index=0, content_index=0,
+                   part={"type": "output_text", "text": a}), out(b)] + completed),
+            "responses output item's text": lambda a, b: ("/v1/responses", "test-model", created + [
+                ev("response.output_item.added", output_index=0, item={
+                    "id": "i1", "type": "message", "content": [{"type": "output_text", "text": a}]}),
+                out(b)] + completed),
+            "responses interleaved items": lambda a, b: ("/v1/responses", "test-model", created + [
+                out(a), out("another item", oi=1, item="i2"), out(b)] + completed),
+            "responses interleaved parts": lambda a, b: ("/v1/responses", "test-model", created + [
+                out(a), out("another part", ci=1), out(b)] + completed),
+            "responses one item id at two positions": lambda a, b: ("/v1/responses", "test-model", created + [
+                out(a, oi=0), out("another item", oi=1, item="i2"), out(b, oi=2)] + completed),
+            "responses interleaved arguments": lambda a, b: ("/v1/responses", "test-model", created + [
+                ev("response.function_call_arguments.delta", item_id="f1", output_index=0, delta=a),
+                ev("response.function_call_arguments.delta", item_id="f2", output_index=1, delta="{}"),
+                ev("response.function_call_arguments.delta", item_id="f1", output_index=0, delta=b)] + completed),
+            "chat shifted tool call positions": lambda a, b: ("/v1/chat/completions", "test-model", chat_start + [
+                tool({"index": 0, "id": "c1", "type": "function", "function": {"name": "f", "arguments": a}}),
+                tool({"index": 1, "id": "c2", "type": "function", "function": {"name": "g", "arguments": ""}}),
+                tool({"index": 1, "function": {"arguments": "{}"}}, {"index": 0, "function": {"arguments": b}})]
+                + chat_end),
+            "chat interleaved choices": lambda a, b: ("/v1/chat/completions", "test-model", chat_start + [
+                self.chat_choices({"index": 0, "delta": {"content": a}}),
+                self.chat_choices({"index": 1, "delta": {"content": "another choice"}}),
+                self.chat_choices({"index": 0, "delta": {"content": b}})] + chat_end),
+            "chat shifted choice positions": lambda a, b: ("/v1/chat/completions", "test-model", chat_start + [
+                self.chat_choices({"index": 0, "delta": {"content": a}}, {"index": 1, "delta": {"content": "x"}}),
+                self.chat_choices({"index": 1, "delta": {"content": "y"}}, {"index": 0, "delta": {"content": b}})]
+                + chat_end),
+        }
+
+    async def test_a_private_string_a_box_joins_from_its_channels_never_reaches_it(self):
+        # F2: the hold-back follows the text the way a client joins it: by each event's own position (a block's
+        # index; an item's output index or id and a part's content index; a choice's and a tool call's index, read
+        # from the object), and from text members outside a delta too. Each answer ends with the fixed error, and
+        # neither the string nor its first four characters reach the box.
+        for name, build in self.joined_splits().items():
+            for secret in (SECRET_HOST, SECRET_KEY):
+                for i in (1, 4, len(secret) // 2, len(secret) - 1):
+                    with self.subTest(case=name, secret=secret[:8], split=i):
+                        path, model, chunks = build("see " + secret[:i], secret[i:] + " now")
+                        _, text, _ = await self.run_stream(chunks, path=path, model=model)
+                        self.assertFixedEnd(text, messages=path == "/v1/messages")
+                        self.assertNotIn(secret.lower().encode(), text.lower())
+                        self.assertNotIn(secret[:4].lower().encode(), text.lower())
+                        self.assertEqual(self.last()["end"], "private")
+
+    async def flows_before_the_end(self, chunks, path, model, marker):
+        """(True when marker reaches the box while the hub still holds the rest of its answer back, the whole
+        answer). The hub's script waits at "GATE" until this sets the gate."""
+        self.hub.gate.clear()
+        self.hub.answer = (200, "text/event-stream", chunks, None)
+        body = json.dumps({"model": model, "stream": True, "input": "hi"}).encode()
+        headers = {"Authorization": "Bearer " + BOX_KEY, "Content-Type": "application/json"}
+        seen, arrived = [], asyncio.Event()
+
+        async def read():
+            # The door sends its headers with the first block it passes: the wait below covers them too.
+            async with self.session.post(self.base + path, data=body, headers=headers) as resp:
+                while True:
+                    part = await resp.content.readany()
+                    if not part:
+                        return
+                    seen.append(part)
+                    if marker in b"".join(seen):
+                        arrived.set()
+
+        reader = asyncio.ensure_future(read())
+        try:
+            await asyncio.wait_for(arrived.wait(), 5)
+            flowed = True
+        except asyncio.TimeoutError:
+            flowed = False
+        self.hub.gate.set()
+        await reader
+        return flowed, b"".join(seen)
+
+    async def test_a_channel_that_has_ended_holds_nothing_back(self):
+        # F3 and X9: a channel whose text ends like the start of a private string holds back only while it is
+        # open. Once its block, part, item or choice ends, what follows flows as it comes. "HTTP" and "https" are
+        # no start of one: the endpoint's host already stands for its address.
+        start = ev("message_start", message={"id": "m1", "role": "assistant", "content": []})
+        flowing = "FLOWING-" + "f" * 8
+
+        def messages(ending):
+            return ("/v1/messages", "claude-test", [
+                start, ev("content_block_start", index=0, content_block={"type": "thinking", "thinking": ""}),
+                ev("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "uses " + ending}),
+                ev("content_block_stop", index=0),
+                ev("content_block_start", index=1, content_block={"type": "text", "text": ""}),
+                ev("content_block_delta", index=1, delta={"type": "text_delta", "text": flowing}), "GATE",
+                ev("content_block_stop", index=1), ev("message_stop")])
+
+        def responses(ending):
+            return ("/v1/responses", "test-model", [
+                ev("response.created", response={"id": "r1", "output": []}),
+                ev("response.reasoning_summary_text.delta", item_id="rs1", output_index=0, summary_index=0,
+                   delta="uses " + ending),
+                ev("response.reasoning_summary_text.done", item_id="rs1", output_index=0, summary_index=0,
+                   text="uses " + ending),
+                ev("response.output_text.delta", item_id="i1", output_index=1, content_index=0, delta=flowing),
+                "GATE", ev("response.completed")])
+
+        def chat_choice(ending):
+            return ("/v1/chat/completions", "test-model", [
+                self.chat_choices({"index": 0, "delta": {"content": "uses " + ending}, "finish_reason": "stop"},
+                                  {"index": 1, "delta": {"content": flowing}}), "GATE",
+                self.chat_choices({"index": 1, "delta": {}, "finish_reason": "stop"}), b"data: [DONE]\n\n"])
+
+        def chat_tool(ending):
+            return ("/v1/chat/completions", "test-model", [
+                self.chat_choices({"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "type": "function", "function": {"name": "fetch_" + ending}}]}}),
+                self.chat_choices({"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"arguments": flowing}}]}}), "GATE",
+                self.chat_choices({"index": 0, "delta": {}, "finish_reason": "tool_calls"}), b"data: [DONE]\n\n"])
+
+        cases = [("messages thinking", messages, ("HTTP", "HTTPS", "https", SECRET_HOST[:5], SECRET_KEY[:6])),
+                 ("responses reasoning summary", responses, ("HTTP", SECRET_HOST[:5], SECRET_KEY[:6])),
+                 ("chat finished choice", chat_choice, ("HTTP", SECRET_HOST[:5], SECRET_KEY[:6])),
+                 ("chat tool name", chat_tool, ("http", "HTTPS"))]
+        for name, build, endings in cases:
+            for ending in endings:
+                with self.subTest(case=name, ending=ending):
+                    path, model, chunks = build(ending)
+                    flowed, text = await self.flows_before_the_end(chunks, path, model, flowing.encode())
+                    self.assertTrue(flowed, "held back until the end: " + repr(text[-300:]))
+                    self.assertEqual(self.last()["end"], "completed")
+
+    async def test_a_clean_answer_past_the_hold_limit_after_an_ended_block_completes(self):
+        # F3: a clean answer over 16 MiB after a block that ended like the start of a private string completes;
+        # nothing of it is held back.
+        start = ev("message_start", message={"id": "m1", "role": "assistant", "content": []})
+        big = ev("content_block_delta", index=1, delta={"type": "text_delta", "text": "a" * (512 * 1024)})
+        for ending in ("HTTPS", SECRET_HOST[:5]):
+            with self.subTest(ending=ending):
+                chunks = [start, ev("content_block_start", index=0, content_block={"type": "thinking", "thinking": ""}),
+                          ev("content_block_delta", index=0,
+                             delta={"type": "thinking_delta", "thinking": "the answer uses " + ending}),
+                          ev("content_block_stop", index=0),
+                          ev("content_block_start", index=1, content_block={"type": "text", "text": ""})] + \
+                    [big] * 34 + [ev("content_block_stop", index=1), ev("message_stop")]
+                status, text, _ = await self.run_stream(chunks, path="/v1/messages", model="claude-test")
+                self.assertEqual((status, self.last()["end"]), (200, "completed"))
+                self.assertGreater(len(text), 17 * 1024 * 1024)
+
+    async def test_the_text_kept_across_channels_is_bounded(self):
+        # What the door keeps of every channel an answer opens (its text, and the channel itself) has one bound:
+        # past it, the answer ends with the fixed error. Below it, the same answer completes.
+        saved = door.MAX_LINE
+        door.MAX_LINE = 4096
+        try:
+            for blocks, end in ((8, "completed"), (200, "shape")):
+                with self.subTest(blocks=blocks):
+                    chunks = [ev("message_start", message={"id": "m1", "role": "assistant", "content": []})]
+                    for i in range(blocks):
+                        chunks += [ev("content_block_start", index=i, content_block={"type": "text", "text": ""}),
+                                   ev("content_block_delta", index=i, delta={"type": "text_delta", "text": "ok"}),
+                                   ev("content_block_stop", index=i)]
+                    _, text, _ = await self.run_stream(chunks + [ev("message_stop")], path="/v1/messages",
+                                                       model="claude-test")
+                    self.assertEqual(self.last()["end"], end)
+        finally:
+            door.MAX_LINE = saved
 
     async def test_chat_needs_a_finish_reason_before_done(self):
         # C3: the hub writes [DONE] itself when the endpoint's stream ends without one, so [DONE] after an answer

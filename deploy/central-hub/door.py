@@ -235,18 +235,20 @@ def outside_route(doc, record, env_prefix, target, path):
 
 
 def private_strings(doc, record):
-    """The outside endpoints' addresses, hosts and keys: none of them may leave in an answer."""
+    """The outside endpoints' hosts and keys: none of them may leave in an answer. An address stands as its host
+    (the address cannot leave without it); only an address with no host to read stands whole. Its scheme is no part
+    of it: an answer that ends "https" or "HTTP" never looks like the start of one."""
     lowered, exact = set(), set()
 
     def add_base(base):
         if isinstance(base, str) and base.strip():
-            lowered.add(base.strip().rstrip("/").lower())
             try:
                 host = urlsplit(base.strip()).hostname
             except ValueError:
                 host = None
-            if host:
-                lowered.add(host.lower().rstrip("."))
+            text = (host.lower().rstrip(".") if host else "") or base.strip().rstrip("/").lower()
+            if text:
+                lowered.add(text)
 
     def add_key(key):
         if isinstance(key, str) and len(key.strip()) >= 8:
@@ -353,16 +355,150 @@ class Lines:
         return [rest] if rest else []
 
 
-def delta_strings(node, path=(), inside=False):
-    """(path, text) for each string an event's deltas carry: what a box joins, event after event, by its path."""
+# ---- the channels a box's client joins text in (Relay.watch) -----------------------------------
+# A channel is (scope, field): the scope is the event's own position (a Messages block's index; a Responses item's
+# output index, or its id, then a part's content or summary index; a Chat choice's index), and the field is the
+# member a client joins in it. A delta extends a channel; a start member (a block, part or item as it is added)
+# begins one; an end (a block's stop, a done event, a choice's finish reason) retires every channel of its scope.
+MESSAGES_STARTS = ("text", "thinking", "signature")
+# Each Responses delta event's field, as the part or item it extends names it; any other delta is a field of its own.
+RESPONSES_FIELDS = {
+    "response.output_text.delta": "text", "response.refusal.delta": "refusal",
+    "response.reasoning_text.delta": "text", "response.reasoning_summary_text.delta": "text",
+    "response.function_call_arguments.delta": "arguments", "response.mcp_call_arguments.delta": "arguments",
+    "response.custom_tool_call_input.delta": "input", "response.code_interpreter_call_code.delta": "code",
+}
+RESPONSES_STARTS = tuple(sorted(set(RESPONSES_FIELDS.values())))
+# Chat members a client copies rather than joins (the generic accumulators join every other string of a delta).
+CHAT_COPIED = ("role", "type")
+# What each channel costs of the bound on what the door keeps across channels, beside the text it keeps.
+CHANNEL_COST = 64
+
+
+def position(value):
+    """An index as a client uses it (a whole number, or digits), else None: one key for every unreadable index."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return None
+
+
+def members(scope, node, fields):
+    """((scope, field), text, True) for each start member of node a delta may extend."""
+    if isinstance(node, dict):
+        for field in fields:
+            if isinstance(node.get(field), str):
+                yield (scope, field), node[field], True
+
+
+def strings(node, path=()):
+    """(path, text) for each string under node; a list's member stands at its own "index" (never at its list
+    position), and one without an index at None."""
     if isinstance(node, dict):
         for key, value in node.items():
-            yield from delta_strings(value, path + (key,), inside or key == "delta")
+            yield from strings(value, path + (key,))
     elif isinstance(node, list):
-        for i, value in enumerate(node):
-            yield from delta_strings(value, path + (i,), inside)
-    elif isinstance(node, str) and inside:
+        for value in node:
+            yield from strings(value, path + (position(value.get("index")) if isinstance(value, dict) else None,))
+    elif isinstance(node, str):
         yield path, node
+
+
+def response_bases(obj):
+    """A Responses event's item scopes: its output index, and its item's id when it names one."""
+    bases = [("o", position(obj.get("output_index")))]
+    item = obj.get("item_id")
+    if not isinstance(item, str) and isinstance(obj.get("item"), dict):
+        item = obj["item"].get("id")
+    if isinstance(item, str) and item:
+        bases.append(("i", item))
+    return bases
+
+
+def response_part(obj):
+    """A Responses event's part within its item: a content or a summary index, or none."""
+    if "content_index" in obj:
+        return ("c", position(obj["content_index"]))
+    if "summary_index" in obj:
+        return ("s", position(obj["summary_index"]))
+    return ()
+
+
+def item_texts(bases, item):
+    """The start members of a Responses item as it is added, and of each part it already holds."""
+    if not isinstance(item, dict):
+        return
+    for base in bases:
+        yield from members(base, item, RESPONSES_STARTS)
+        for name, letter in (("content", "c"), ("summary", "s")):
+            parts = item.get(name)
+            for i, part in enumerate(parts if isinstance(parts, list) else []):
+                yield from members(base + (letter, i), part, RESPONSES_STARTS)
+
+
+def messages_texts(kind, obj):
+    if kind == "message_start":
+        message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        blocks = message.get("content")
+        for i, block in enumerate(blocks if isinstance(blocks, list) else []):
+            yield from members(("b", i), block, MESSAGES_STARTS)
+    elif kind == "content_block_start":
+        yield from members(("b", position(obj.get("index"))), obj.get("content_block"), MESSAGES_STARTS)
+    elif kind == "content_block_delta" and isinstance(obj.get("delta"), dict):
+        for field, text in obj["delta"].items():
+            if field != "type" and isinstance(text, str):
+                yield (("b", position(obj.get("index"))), field), text, False
+
+
+def responses_texts(kind, obj):
+    if kind in ("response.created", "response.in_progress"):
+        response = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+        items = response.get("output")
+        for i, item in enumerate(items if isinstance(items, list) else []):
+            ids = [("i", item["id"])] if isinstance(item, dict) and isinstance(item.get("id"), str) else []
+            yield from item_texts([("o", i)] + ids, item)
+    elif kind == "response.output_item.added":
+        yield from item_texts(response_bases(obj), obj.get("item"))
+    elif kind in ("response.content_part.added", "response.reasoning_summary_part.added"):
+        for base in response_bases(obj):
+            yield from members(base + response_part(obj), obj.get("part"), RESPONSES_STARTS)
+    elif isinstance(kind, str) and kind.endswith(".delta"):
+        for base in response_bases(obj):
+            scope = base + response_part(obj)
+            if isinstance(obj.get("delta"), str):
+                yield (scope, RESPONSES_FIELDS.get(kind, kind)), obj["delta"], False
+            else:
+                for path, text in strings(obj.get("delta")):
+                    yield (scope, (kind,) + path), text, False
+
+
+def chat_texts(obj):
+    for choice in obj.get("choices") if isinstance(obj.get("choices"), list) else []:
+        if isinstance(choice, dict):
+            for path, text in strings(choice.get("delta")):
+                if not path or path[-1] not in CHAT_COPIED:
+                    yield (("c", position(choice.get("index"))), path), text, False
+
+
+def ends(route, kind, obj):
+    """The scopes this event ends: a Messages block's stop, a Responses done event (its part, or its whole item), a
+    Chat choice's finish reason."""
+    if route == "/v1/messages":
+        if kind == "content_block_stop":
+            yield ("b", position(obj.get("index")))
+    elif route == "/v1/responses":
+        if isinstance(kind, str) and kind.endswith(".done"):
+            for base in response_bases(obj):
+                yield base + response_part(obj)
+    else:
+        for choice in obj.get("choices") if isinstance(obj.get("choices"), list) else []:
+            if isinstance(choice, dict) and choice.get("finish_reason") not in (None, ""):
+                yield ("c", position(choice.get("index")))
 
 
 def begins(text, secret):
@@ -384,15 +520,19 @@ class Relay:
     follow a finish reason), or an end with no terminal event ends the answer with the one fixed error event
     (cp-tbnf F2(a)).
 
-    A private string can come in pieces, one delta at a time, for the box to join. The text of each delta channel
-    (an event type and the path of a string under its delta) is followed across events: a channel whose text
-    ends with the start of a private string holds back that event and every one after it, until the next piece
-    shows it is not one (they pass together) or is (the answer ends, and none of them passes)."""
+    A private string can come in pieces for the box to join. The door follows the text the way a client joins it,
+    by channel (each event's own position and the member joined there; see "the channels" above), from a block's,
+    part's or item's start member to its last delta. An open channel whose text ends with the start of a private
+    string holds back that event and every one after it, until the next piece shows it is not one (they pass
+    together) or is (the answer ends, and none of them passes). A channel that has ended (its block's stop, its
+    done event, its choice's finish reason) never holds anything back. What the door keeps across channels is
+    bounded: past MAX_LINE (each channel counted at CHANNEL_COST beside its text), the answer ends."""
 
     def __init__(self, route, private):
         self.route, self.private = route, private
         self.names, self.data, self.size, self.done, self.finished = [], [], 0, False, False
-        self.tails, self.held, self.held_size = {}, [], 0
+        # channel -> [the last self.keep characters of its joined text, open]
+        self.channels, self.kept, self.held, self.held_size = {}, 0, [], 0
         self.keep = max((len(s) for group in private for s in group), default=1) - 1
 
     def feed(self, line):
@@ -477,19 +617,54 @@ class Relay:
         return prefix + b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n", obj
 
     def watch(self, obj):
-        """Follow each delta channel's text; refuse when the pieces join into a private string."""
+        """Follow the text of each channel this event extends, then retire the channels it ends."""
         kind = obj.get("type") if isinstance(obj.get("type"), str) else None
-        for path, text in delta_strings(obj):
-            channel = (kind, path)
-            joined = self.tails.get(channel, "") + text
-            if holds_private(joined, self.private):
-                raise Refused("private")
-            self.tails[channel] = joined[-self.keep:] if self.keep > 0 else ""
+        if self.route == "/v1/messages":
+            texts = messages_texts(kind, obj)
+        elif self.route == "/v1/responses":
+            texts = responses_texts(kind, obj)
+        else:
+            texts = chat_texts(obj)
+        for channel, text, start in texts:
+            self.join(channel, text, start)
+        for scope in ends(self.route, kind, obj):
+            self.retire(scope)
+
+    def join(self, key, text, start):
+        """Join text to its channel; refuse when the pieces join into a private string."""
+        if not text:
+            return
+        channel = self.channels.get(key)
+        if channel is None:
+            channel = self.channels[key] = ["", True]
+            self.kept += CHANNEL_COST
+        elif start and channel[0]:
+            # A second start of text already begun: one client joins what follows to the old text, another to the
+            # new. No stream the formats document does this.
+            raise Refused("event")
+        joined = channel[0] + text
+        if holds_private(joined, self.private):
+            raise Refused("private")
+        tail = joined[-self.keep:] if self.keep > 0 else ""
+        self.kept += len(tail) - len(channel[0])
+        channel[0] = tail
+        if self.kept > MAX_LINE:
+            raise Refused("shape")
+
+    def retire(self, scope):
+        """The channels of scope have ended; they never hold anything back again. The last check of their text is
+        the end event's own (a done event carries the joined text, and check reads it whole). Their text is still
+        followed: a piece joined to it after its end that completes a private string is still refused."""
+        for (channel_scope, _), channel in self.channels.items():
+            if channel_scope[:len(scope)] == scope:
+                channel[1] = False
 
     def pending(self):
-        """True while a channel's text ends with the start of a private string."""
+        """True while an open channel's text ends with the start of a private string."""
         lowered, exact = self.private
-        for tail in self.tails.values():
+        for tail, open_ in self.channels.values():
+            if not open_:
+                continue
             low = tail.lower()
             if any(begins(low, s) for s in lowered) or any(begins(tail, s) for s in exact):
                 return True
