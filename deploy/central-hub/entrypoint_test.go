@@ -1496,6 +1496,47 @@ func TestTheOutsideGroupCallsOutThroughTheEgressGuard(t *testing.T) {
 	}
 }
 
+func TestAChangedEgressPortMovesTheOutsideGroupsProxy(t *testing.T) {
+	// X3: the group boot wrote with the guard on one loopback port is still boot's own after the port changes. The
+	// next boot starts and rewrites the group's proxy address to the guard's new port, and says so in one line.
+	for _, shape := range []string{"messages", "responses", "chat"} {
+		t.Run(shape, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll(shape, testOutsideKey1)
+			b.mustRun()
+			b.hubStart()
+			b.env["CENTRAL_HUB_EGRESS_PORT"] = "8319"
+			out := b.mustRun()
+			if strings.Count(out, "http://127.0.0.1:8319") != 1 {
+				t.Fatalf("boot does not say, in one line, that the proxy moved to the new port:\n%s", out)
+			}
+			cfg := b.load()
+			var proxies []string
+			for _, key := range cfg.ClaudeKey {
+				proxies = append(proxies, key.ProxyURL)
+			}
+			for _, key := range cfg.CodexKey {
+				proxies = append(proxies, key.ProxyURL)
+			}
+			for _, group := range cfg.OpenAICompatibility {
+				for _, entry := range group.APIKeyEntries {
+					proxies = append(proxies, entry.ProxyURL)
+				}
+			}
+			if len(proxies) != 1 || proxies[0] != "http://127.0.0.1:8319" {
+				t.Fatalf("the outside group's proxies after the port change = %q, want [http://127.0.0.1:8319]", proxies)
+			}
+			if bytes.Contains(b.read(), []byte(egressURL)) {
+				t.Fatalf("the saved config still names the old port:\n%s", b.read())
+			}
+			if again := b.mustRun(); strings.Contains(again, "8319") {
+				t.Fatalf("a boot on the port the group already names says it moved:\n%s", again)
+			}
+		})
+	}
+}
+
 func TestBootAsRootHandsOverOnlyTheVolumeItself(t *testing.T) {
 	// N11: root changes the owner of the volume's own directory, never recursively through what the hub's
 	// user has written there.

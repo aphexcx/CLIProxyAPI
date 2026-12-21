@@ -90,6 +90,8 @@ SERVER_OPTIONS = {"handler_cancellation": True}
 # The egress guard: the one request it takes, and the one port it connects to.
 CONNECT = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):([0-9]{1,5}) HTTP/1\.[01]")
 HTTPS_PORT = 443
+# The NAT64 prefixes (well-known and local-use) and IPv4-translated IPv6: never a public address of their own.
+NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0:0:0/96"))
 
 
 def fail(status, message="Request refused", headers=None):
@@ -791,12 +793,34 @@ class Door:
         return response
 
 
+def global_unicast_ip(ip):
+    """True when ip is a global unicast address by Python's own tables: global, and none of multicast, reserved,
+    unspecified, loopback, link-local or private."""
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified or ip.is_loopback
+                                 or ip.is_link_local or ip.is_private)
+
+
+def global_unicast(address):
+    """True when address (numeric, a zone allowed) is a global unicast one, and so is every IPv4 address it embeds.
+    The NAT64 prefixes and IPv4-translated IPv6 are refused whole: they reach an IPv4 address of a translator's
+    choosing."""
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if ip.version == 6:
+        if any(ip in network for network in NOT_PUBLIC_V6):
+            return False
+        embedded = [ip.ipv4_mapped, ip.sixtofour] + list(ip.teredo or ())
+        if any(v4 is not None and not global_unicast_ip(v4) for v4 in embedded):
+            return False
+    return global_unicast_ip(ip)
+
+
 def resolve_public(host):
-    """The addresses host resolves to when every one of them is a global one, else None."""
+    """The addresses host resolves to when every one of them is a global unicast one, else None. The enrollment's
+    save and the egress guard both judge by it."""
     try:
         infos = socket.getaddrinfo(host, HTTPS_PORT, type=socket.SOCK_STREAM)
         addresses = list(dict.fromkeys(info[4][0] for info in infos))
-        if addresses and all(ipaddress.ip_address(a.split("%", 1)[0]).is_global for a in addresses):
+        if addresses and all(global_unicast(a) for a in addresses):
             return addresses
     except (OSError, UnicodeError, ValueError):
         pass
@@ -804,7 +828,7 @@ def resolve_public(host):
 
 
 def public_only(host):
-    """True when every address the host resolves to is a global one."""
+    """True when every address the host resolves to is a global unicast one."""
     return resolve_public(host) is not None
 
 

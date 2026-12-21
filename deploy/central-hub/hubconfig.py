@@ -124,6 +124,7 @@ DOOR_PORT_DEFAULT = 8080
 # The door's egress guard on loopback (door.py): the outside group's proxy, through which every connection the hub
 # makes for it (each redirect, each new DNS answer) is checked against the enrollment's public-address rule.
 EGRESS_PORT_DEFAULT = 8318
+EGRESS_URL = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
 HUB_PORT = 8317
 # The top-level sections of the v8 layout (internal/config/config_v8.go, v8AllowedRoots). The hub's loader still
 # reads the pre-v8 fields too (codex-api-key, request-log, api-key-policies, ...), which this boot never sees: a
@@ -457,6 +458,25 @@ def egress_url(env):
     return "http://127.0.0.1:%d" % egress_port(env)
 
 
+def boots_proxy(value):
+    """True when value is a proxy address boot writes: the egress guard on a valid loopback port (the setting's value
+    when boot wrote it; an operator may have changed the setting since)."""
+    match = EGRESS_URL.fullmatch(value) if isinstance(value, str) else None
+    return match is not None and int(match.group(1)) < 65536 and int(match.group(1)) != HUB_PORT
+
+
+def owned_proxy(doc):
+    """The proxy address of the one key of the one owned group, or None."""
+    owned = doc.get(OWNED_KEY) if isinstance(doc, dict) else None
+    for groups in owned.values() if isinstance(owned, dict) else []:
+        for group in groups if isinstance(groups, list) else []:
+            keys = group.get("keys") if isinstance(group, dict) else None
+            for key in keys if isinstance(keys, list) else []:
+                if isinstance(key, dict) and "proxy-url" in key:
+                    return key["proxy-url"]
+    return None
+
+
 def strip_owned(text):
     """Remove the top-level api-keys block and the marker lines from text.
 
@@ -494,8 +514,9 @@ def check_owned_mapping(owned, env):
 
     The prefix alone proves nothing: the mapping may hold at most one group, in one of the three providers, with
     the outside prefix, the name "outside", only the fields the templates write, and one key (its proxy, when it
-    names one, the door's egress guard). Anything else (a second group or a second key under the same prefix
-    included) is a credential boot cannot prove it wrote, so it may neither remove it nor serve it.
+    names one, the door's egress guard on a loopback port: boot rewrites it to the current port). Anything else (a
+    second group or a second key under the same prefix included) is a credential boot cannot prove it wrote, so it
+    may neither remove it nor serve it.
     """
     if owned is None:
         return
@@ -523,7 +544,8 @@ def check_owned_mapping(owned, env):
         keys = group.get("keys")
         if group.get("name") != "outside" or set(group) - GROUP_FIELDS or not isinstance(keys, list) or \
                 len(keys) != 1 or not isinstance(keys[0], dict) or set(keys[0]) - KEY_FIELDS or \
-                not isinstance(keys[0].get("api-key"), str) or keys[0].get("proxy-url", egress_url(env)) != egress_url(env):
+                not isinstance(keys[0].get("api-key"), str) or \
+                ("proxy-url" in keys[0] and not boots_proxy(keys[0]["proxy-url"])):
             raise Refused("api-keys.%s holds a group under the outside prefix that is not the one group, with its one "
                           "key, that boot writes" % provider)
 
@@ -926,7 +948,11 @@ def later_boot(config_path, data_dir, template_dir, env):
     clean_previous(config_path)
     if candidate == current:
         return
-    state = "written" if OWNED_KEY in parse(candidate, "the new config") else "removed"
+    candidate_doc = parse(candidate, "the new config")
+    state = "written" if OWNED_KEY in candidate_doc else "removed"
+    before, after = owned_proxy(current_doc), owned_proxy(candidate_doc)
+    if before is not None and after is not None and before != after:
+        log("outside group's proxy moved to the egress guard's current port: %s" % after)
     if unhashed_secret(current_doc):
         # The hub has not started on this file yet; a copy would keep its
         # management secret in the clear after the hub hashes the live one.

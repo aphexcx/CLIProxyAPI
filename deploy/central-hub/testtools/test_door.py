@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -93,7 +94,47 @@ SERVER_OPTIONS = getattr(door, "SERVER_OPTIONS", {})
 RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=3072)
 rsa.generate_private_key = lambda **_: RSA_KEY
 # The enrollment's host check resolves names; these tests use names that never resolve.
+REAL_PUBLIC_ONLY = door.public_only
 door.public_only = lambda host: host.endswith(".invalid") and not host.startswith("private.")
+# C12 and F1: answers the egress guard and the enrollment refuse. Each holds an address that is not a global unicast
+# one, or embeds an IPv4 address that is not, alone or beside a public one.
+NOT_PUBLIC_ANSWERS = {
+    "loopback": ["127.0.0.1"], "loopback v6": ["::1"], "unspecified": ["0.0.0.0"], "unspecified v6": ["::"],
+    "this network": ["0.1.2.3"], "private 10": ["10.0.0.1"], "private 172": ["172.16.0.1"],
+    "private 192": ["192.168.1.1"], "shared": ["100.64.0.1"], "link-local": ["169.254.169.254"],
+    "link-local v6": ["fe80::1"], "unique local": ["fd00::1"], "multicast": ["224.0.0.1"],
+    "multicast site": ["239.255.255.250"], "multicast v6 link": ["ff02::1"], "multicast v6 site": ["ff05::1"],
+    "multicast v6 global": ["ff0e::1"], "reserved": ["240.0.0.1"], "broadcast": ["255.255.255.255"],
+    "benchmarking": ["198.18.0.1"], "documentation": ["192.0.2.1"], "documentation v6": ["2001:db8::1"],
+    "nat64 of loopback": ["64:ff9b::7f00:1"], "nat64 of link-local": ["64:ff9b::a9fe:a9fe"],
+    "nat64 of a public address": ["64:ff9b::808:808"], "local-use nat64": ["64:ff9b:1::808:808"],
+    "translated loopback": ["::ffff:0:7f00:1"], "translated public": ["::ffff:0:808:808"],
+    "mapped loopback": ["::ffff:127.0.0.1"], "mapped private": ["::ffff:10.0.0.1"],
+    "mapped link-local": ["::ffff:169.254.169.254"], "mapped multicast": ["::ffff:224.0.0.1"],
+    "ipv4-compatible": ["::8.8.8.8"], "6to4 of loopback": ["2002:7f00:1::1"],
+    "teredo of loopback": ["2001:0:4136:e378:8000:63bf:80ff:fffe"],
+    "public beside loopback": ["8.8.8.8", "127.0.0.1"], "public beside multicast v6": ["2606:4700:4700::1111", "ff02::1"],
+}
+PUBLIC_ANSWERS = {"public": ["8.8.8.8"], "public v6": ["2606:4700:4700::1111"], "mapped public": ["::ffff:8.8.8.8"]}
+
+
+@contextlib.contextmanager
+def answers(table):
+    """Names <case>.answer.invalid resolve as the table says (no other name changes)."""
+    real = socket.getaddrinfo
+    names = {re.sub(r"[^a-z0-9]+", "-", case) + ".answer.invalid": addresses for case, addresses in table.items()}
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host not in names:
+            return real(host, port, *args, **kwargs)
+        return [(socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 (a, port, 0, 0) if ":" in a else (a, port)) for a in names[host]]
+
+    socket.getaddrinfo = getaddrinfo
+    try:
+        yield {case: re.sub(r"[^a-z0-9]+", "-", case) + ".answer.invalid" for case in table}
+    finally:
+        socket.getaddrinfo = real
 
 
 def ev(kind, **extra):
@@ -1027,6 +1068,34 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.saved[0](host), host)
         self.assertEqual(self.saved[0]("8.8.8.8"), ["8.8.8.8"])
 
+    async def test_no_address_but_a_global_unicast_one_is_ever_dialed(self):
+        # F1: the guard dials an address only when every address of the answer is a global unicast one, and so is
+        # each IPv4 address it embeds. A public address beside a loopback one refuses the answer whole (F8's first
+        # mutant: all() turned into any()). What passes is dialed, and only that.
+        door.resolve_public = self.saved[0]
+        real_open, dialed = asyncio.open_connection, []
+
+        async def open_connection(host, port, *args, **kwargs):
+            if (host, port) == ("127.0.0.1", self.guard_port):
+                return await real_open(host, port, *args, **kwargs)
+            dialed.append(host)
+            raise OSError("this test connects nowhere")
+
+        asyncio.open_connection = open_connection
+        try:
+            with answers(dict(NOT_PUBLIC_ANSWERS, **PUBLIC_ANSWERS)) as names:
+                for case, addresses in list(NOT_PUBLIC_ANSWERS.items()) + list(PUBLIC_ANSWERS.items()):
+                    with self.subTest(answer=case):
+                        dialed.clear()
+                        head, _, writer = await self.connect(b"CONNECT %s:%d HTTP/1.1" % (names[case].encode(),
+                                                                                          self.port))
+                        writer.close()
+                        # Nothing listens on the public addresses here: every answer ends 403.
+                        self.assertTrue(head.startswith(b"HTTP/1.1 403"), head)
+                        self.assertEqual(dialed, [] if case in NOT_PUBLIC_ANSWERS else addresses)
+        finally:
+            asyncio.open_connection = real_open
+
 
 class LogTests(DoorCase):
     async def test_log_rotates_and_never_follows_a_link(self):
@@ -1161,6 +1230,27 @@ class EnrollmentTests(DoorCase):
             self.assertEqual(self.hub.owned, {})
         status, answer = await self.save(proof, "https://api.example.invalid/v1", "sk-test-" + "k" * 30, "messages")
         self.assertEqual(status, 200)
+
+    async def test_an_address_that_is_not_global_unicast_is_never_saved(self):
+        # F1: the enrollment holds its address to the egress guard's rule, by the same function: every address the
+        # name resolves to must be a global unicast one, and so must each IPv4 address it embeds.
+        proof, stand_in = self.invite(), door.public_only
+        door.public_only = REAL_PUBLIC_ONLY
+        try:
+            with answers(dict(NOT_PUBLIC_ANSWERS, **PUBLIC_ANSWERS)) as names:
+                pub = await self.page_key()
+                for case in NOT_PUBLIC_ANSWERS:
+                    with self.subTest(answer=case):
+                        status, answer = await self.save(proof, "https://%s/v1" % names[case], "sk-test-" + "k" * 30,
+                                                         "responses", pub=pub)
+                        self.assertEqual((status, answer), (400, {"saved": False, "field": "address"}))
+                        self.assertFalse(self.saved())
+                        self.assertEqual(self.hub.owned, {})
+                status, _ = await self.save(proof, "https://%s/v1" % names["public"], "sk-test-" + "k" * 30,
+                                            "responses", pub=pub)
+                self.assertEqual(status, 200)
+        finally:
+            door.public_only = stand_in
 
     async def test_a_save_needs_the_origin_and_the_invitation(self):
         proof = self.invite()

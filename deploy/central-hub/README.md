@@ -49,7 +49,7 @@ the volume without passing through anyone's hands.
 | `CENTRAL_HUB_OUTSIDE_THINKING_LEVELS` | setting, optional | The thinking levels each outside model takes (for example `low,medium,high,xhigh`). |
 | `CENTRAL_HUB_OUTSIDE_PRIORITY` | setting, default `1` | The outside group's priority: an integer the hub reads into 64 bits. |
 | `CENTRAL_HUB_ENROLL_REFUSED_DOMAINS` | setting, optional | Comma-separated domains an enrollment may not name (this hub's own name and `localhost` are always refused). The egress guard refuses them too. |
-| `CENTRAL_HUB_EGRESS_PORT` | setting, default `8318` | The door's egress guard's port on loopback (below, "The egress guard"): neither the door's port nor the hub's. |
+| `CENTRAL_HUB_EGRESS_PORT` | setting, default `8318` | The door's egress guard's port on loopback (below, "The egress guard"): neither the door's port nor the hub's. A change takes effect at the next boot, which moves the outside group's proxy address to the new port and logs one line saying so. |
 | `CENTRAL_HUB_STOP_GRACE_SECONDS` | setting, default `8` | How long the supervisor waits after SIGTERM before it kills a process that has not stopped. |
 | `CENTRAL_HUB_EGRESS_LOOPBACK_HOSTS` | test setting, never on Fly | Names the egress guard lets reach a loopback address, still on port 443 only (nothing of this machine listens there): the door proof's stand-in endpoint runs on loopback. |
 
@@ -270,8 +270,13 @@ call to the endpoint.
 `proxy-url`: every connection the hub makes for the outside group, each
 redirect and each new DNS answer included, goes through it. It takes only
 `CONNECT <name>:443`, for a name that is not a refused domain and resolves to
-global addresses only, and connects to an address it checked; anything else is
-a 403 and no connection. So the enrollment's public-address check holds for
+global unicast addresses only, and connects to an address it checked; anything
+else is a 403 and no connection. Every address of the answer must pass: not
+multicast, reserved, unspecified, loopback, link-local or private, not in a
+NAT64 prefix (`64:ff9b::/96`, `64:ff9b:1::/48`) or IPv4-translated IPv6
+(`::ffff:0:0:0/96`), and an IPv6 address that embeds an IPv4 one (mapped, 6to4,
+Teredo) passes only when that IPv4 address passes too. The enrollment's save
+judges its address by the same function, so the public-address check holds for
 every call, not only at the save. It logs nothing and sets no timeout.
 
 **Our own seats later.** Seats signed in on this hub serve in their own groups
