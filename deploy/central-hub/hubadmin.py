@@ -29,6 +29,7 @@ Commands:
                                    group boot writes) and wait for it to serve
   outside-remove                   remove the enrollment from the volume and its group from the hub
   get PATH                         GET a management path; every credential in the answer is <redacted>
+                                   (an answer that is not JSON, such as config.yaml, prints only by reveal)
   reveal PATH                      GET a management path with its credentials in the clear
   post|put|patch PATH              send stdin (JSON) to a management path
   delete PATH                      DELETE a management path, its query included
@@ -42,6 +43,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 
@@ -56,9 +58,11 @@ LOCK_WAIT_SECONDS = 5
 INVITATION_SECONDS = 1800
 INVITATION_NAME = "invitation.json"
 LIVE_WAIT_SECONDS = 20
-# Each key key-issue made, by label: the SHA-256 of the key (the hub's own ClientKeyID; never the key). It tells a
-# revoked key apart from one whose policy a management write removed or relabelled while the key still serves.
-ISSUED_NAME = "box-keys.json"
+# Each key key-issue made, by label: the SHA-256 of the key (the hub's own ClientKeyID). It tells a revoked key apart
+# from one whose policy a management write removed or relabelled while the key still serves. A revoke the running hub
+# has not confirmed yet keeps the key itself there ("revoking"), so status and a second revoke can ask the running hub
+# again; once it refuses the key, only its hash stays, marked "revoked".
+ISSUED_NAME = hubconfig.ISSUED_NAME
 # The credential groups an enrollment fills, in any of its formats.
 OUTSIDE_GROUPS = frozenset(shape["group"] for shape in hubconfig.SHAPES.values())
 # A field whose value is a credential or an upstream address: a generic read prints it as <redacted>.
@@ -91,6 +95,15 @@ class Granted(hubconfig.Refused):
 
 class Unavailable(Exception):
     """The key state cannot be read, or does not read consistent: nothing is certified."""
+
+
+class Ambiguous(hubconfig.Refused):
+    """More than one key answers to a label: two policies carry it, or its policy names another key than the one
+    key-issue recorded for it. Nothing is revoked or certified; the message names the label and the count only."""
+
+    def __init__(self, label, count):
+        super().__init__("%d keys answer to the label %s (its policies, or its policy and the key issued as it); "
+                         "nothing was revoked: settle it by hand (reveal, then one management write)" % (count, label))
 
 
 @contextlib.contextmanager
@@ -198,7 +211,8 @@ def issued_path(data_dir):
 
 
 def read_issued(data_dir):
-    """{label: {"key": key_id}} for the keys key-issue made; {} before the first. Unavailable when unreadable."""
+    """{label: {"key": key_id, ...}} for the keys key-issue made; {} before the first. Unavailable when it is not a
+    regular file of this user of mode 0600 exactly, or does not parse."""
     try:
         fd = hubconfig.open_regular(issued_path(data_dir))
     except FileNotFoundError:
@@ -207,6 +221,9 @@ def read_issued(data_dir):
         raise Unavailable("%s is not a file" % ISSUED_NAME)
     try:
         with os.fdopen(fd, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise Unavailable("%s is not a 0600 file of this user" % ISSUED_NAME)
             issued = json.load(handle)
     except (OSError, ValueError):
         raise Unavailable("%s does not parse" % ISSUED_NAME)
@@ -254,16 +271,24 @@ def key_issue(env, data_dir, label, tokens, groups):
         if any(p.get("label") == label for p in policies.values()):
             raise hubconfig.Refused("the label is in use; revoke it first")
         issued = read_issued(data_dir)
-        earlier = issued.get(label, {}).get("key")
-        if earlier in {key_id(k) for k in keys if k.strip()}:
+        earlier = issued.get(label, {})
+        if earlier.get("key") in {key_id(k) for k in keys if k.strip()}:
             raise hubconfig.Refused("a key issued earlier as %s still serves (its policy was removed or relabelled): "
+                                    "run key-revoke %s first" % (label, label))
+        if earlier.get("revoking"):
+            raise hubconfig.Refused("the running hub has not confirmed the revoke of the key issued earlier as %s: "
                                     "run key-revoke %s first" % (label, label))
         # The shape the router's kit unwraps on a box: 48 URL-safe characters.
         key = secrets.token_urlsafe(36)
-        # Recorded before the change, so a key the hub took is always on record.
+        # Recorded before the change, so a key the hub took is always on record; taken back unless it saved.
         write_issued(data_dir, dict(issued, **{label: {"key": key_id(key)}}))
-        status, _, _ = management.call("PATCH", "/v8/management/config/access",
-                                       {"api-keys": keys + [key], "api-key-policies": {key: policy}}, etag)
+        try:
+            status, _, _ = management.call("PATCH", "/v8/management/config/access",
+                                           {"api-keys": keys + [key], "api-key-policies": {key: policy}}, etag)
+        except Unavailable:
+            write_issued(data_dir, issued)
+            raise Unavailable("the hub did not answer the change, which it may have saved; no key was printed: run "
+                              "key-status %s, then key-revoke %s if it says active" % (label, label))
         if status != 200:
             write_issued(data_dir, issued)
             raise hubconfig.Refused("the hub refused the change (HTTP %d); no key was issued" % status)
@@ -284,12 +309,38 @@ def refused_by_running_hub(management, key):
     return status == 401
 
 
+def label_holder(keys, policies, label, entry):
+    """The one key that answers to label, or None: the key its policy names, or the listed key key-issue recorded
+    for it. Ambiguous when more than one does (two policies carry the label, or its policy names another key than the
+    recorded one)."""
+    named = [k for k, p in policies.items() if p.get("label") == label]
+    identities = {key_id(k) for k in named}
+    if entry.get("key"):
+        identities.add(entry["key"])
+    if len(identities) > 1:
+        raise Ambiguous(label, len(identities))
+    if named:
+        return named[0]
+    listed = [k for k in keys if k.strip() and key_id(k) == entry.get("key")]
+    return listed[0] if listed else None
+
+
+def confirm_revoked(data_dir, label, key):
+    """Mark the label's pending revoke of key confirmed: drop the key itself from the record, keep its hash."""
+    with lock(data_dir):
+        issued = read_issued(data_dir)
+        if issued.get(label, {}).get("revoking") == key:
+            write_issued(data_dir, dict(issued, **{label: {"key": key_id(key), "revoked": True}}))
+
+
 def key_revoke(env, data_dir, label):
     """Remove the label's key and policy in one change. Returns 'revoked' or 'absent'.
 
-    The label's key is the one its policy names and the one key-issue recorded for it (a management write may have
-    removed or relabelled its policy while the key serves). 'revoked' is printed only once the running hub refuses
-    the key; until then the door already does (it reads the saved file), and the command says unavailable.
+    The label's key is the one its policy names, or the one key-issue recorded for it (a management write may have
+    removed its policy while the key serves); when both name a key and they differ, or two policies carry the label,
+    nothing is revoked (Ambiguous). 'revoked' is printed only once the running hub refuses the key; until then the
+    door already does (it reads the saved file), the command says unavailable, and the revoke stays pending in the
+    record: a second revoke (or key-status) asks the running hub again.
     """
     if not LABEL.fullmatch(label or ""):
         raise hubconfig.Refused("the label is not lower-case letters, digits and '-', starting with a letter")
@@ -297,40 +348,51 @@ def key_revoke(env, data_dir, label):
     with lock(data_dir):
         access, etag = management.get("/v8/management/config/access")
         keys, policies = key_state(access)
-        recorded = read_issued(data_dir).get(label, {}).get("key")
-        held = {key for key, policy in policies.items() if policy.get("label") == label}
-        held |= {key for key in keys if key.strip() and key_id(key) == recorded}
-        if not held:
-            return "absent"
-        gone = {key.strip() for key in held}
-        left = [k for k in keys if k.strip() and k.strip() not in gone]
-        if not left:
-            raise hubconfig.Refused("no other key would remain, and the hub would serve every caller")
-        serving = [k for k in keys if k.strip() in gone]
-        after = dict(access)
-        after["api-keys"] = [k for k in keys if k.strip() not in gone]
-        after["api-key-policies"] = {k: p for k, p in policies.items() if k.strip() not in gone}
-        status, _, _ = management.call("PUT", "/v8/management/config/access", after, etag)
-        if status != 200:
-            raise hubconfig.Refused("the hub refused the change (HTTP %d); nothing was revoked" % status)
-        back, _ = management.get("/v8/management/config/access")
-        back_keys, back_policies = key_state(back)
-        if any(k.strip() in gone for k in back_keys) or any(k.strip() in gone for k in back_policies) or \
-                any(p.get("label") == label for p in back_policies.values()):
-            raise Unavailable("the read-back still shows the label's key")
-    if not all(wait_until(lambda key=key: refused_by_running_hub(management, key), LIVE_WAIT_SECONDS)
-               for key in serving):
+        issued = read_issued(data_dir)
+        entry = issued.get(label) or {}
+        holder = label_holder(keys, policies, label, entry)
+        if holder is None:
+            if entry.get("revoking"):
+                pending = entry["revoking"]
+            elif entry.get("revoked") is True:
+                return "revoked"
+            else:
+                return "absent"
+        else:
+            pending = holder.strip()
+            if not [k for k in keys if k.strip() and k.strip() != pending]:
+                raise hubconfig.Refused("no other key would remain, and the hub would serve every caller")
+            after = dict(access)
+            after["api-keys"] = [k for k in keys if k.strip() != pending]
+            after["api-key-policies"] = {k: p for k, p in policies.items() if k.strip() != pending}
+            # Pending before the change: a revoke the hub saved is never left without the key to check it by.
+            write_issued(data_dir, dict(issued, **{label: {"key": key_id(pending), "revoking": pending}}))
+            status, _, _ = management.call("PUT", "/v8/management/config/access", after, etag)
+            if status != 200:
+                write_issued(data_dir, issued)
+                raise hubconfig.Refused("the hub refused the change (HTTP %d); nothing was revoked" % status)
+            back, _ = management.get("/v8/management/config/access")
+            back_keys, back_policies = key_state(back)
+            if any(k.strip() == pending for k in back_keys) or any(k.strip() == pending for k in back_policies) or \
+                    any(p.get("label") == label for p in back_policies.values()):
+                raise Unavailable("the read-back still shows the label's key")
+    if not wait_until(lambda: refused_by_running_hub(management, pending), LIVE_WAIT_SECONDS):
         raise Unavailable("the revoke is saved and the door refuses the key, but the running hub still accepted it "
-                          "after %d s" % LIVE_WAIT_SECONDS)
+                          "after %d s; it stays pending: run key-revoke %s again" % (LIVE_WAIT_SECONDS, label))
+    with contextlib.suppress(LockBusy):
+        confirm_revoked(data_dir, label, pending)  # else the next status or revoke confirms it
     return "revoked"
 
 
 def key_status(env, data_dir, label):
     """'active', 'revoked' or 'unavailable', and the label's month-to-date rows.
 
-    'revoked' only when no listed key is the label's: neither one its policy names nor the one key-issue recorded
-    for it. A label never issued here, or whose recorded key still serves without its policy or under another
-    label, is 'unavailable': nothing is certified.
+    'active' when the label's policy names a listed key. 'revoked' only when no listed key is the label's and the
+    running hub refuses its key: asked now when the key is at hand (a revoke still pending, or a policy whose key is
+    gone from the list), or confirmed by an earlier revoke. Anything else is 'unavailable', and nothing is certified:
+    a label never issued here, a key issued as the label that still serves without its policy, more than one key
+    answering to the label, a key removed by a management write that no revoke confirmed, or a hub that did not
+    answer.
     """
     if not LABEL.fullmatch(label or ""):
         raise hubconfig.Refused("the label is not lower-case letters, digits and '-', starting with a letter")
@@ -338,21 +400,25 @@ def key_status(env, data_dir, label):
         management = Management(env)
         access, _ = management.get("/v8/management/config/access")
         keys, policies = key_state(access)
-        recorded = read_issued(data_dir).get(label, {}).get("key")
-    except Unavailable:
+        entry = read_issued(data_dir).get(label) or {}
+        holder = label_holder(keys, policies, label, entry)
+        listed = {key_id(k) for k in keys if k.strip()}
+        named = holder is not None and policies.get(holder, {}).get("label") == label
+        if named and key_id(holder) in listed:
+            state = "active"
+        elif entry.get("key") in listed or (holder is None and not entry):
+            state = "unavailable"
+        else:
+            at_hand = entry.get("revoking") or (holder if named else None)
+            if at_hand:
+                state = "revoked" if refused_by_running_hub(management, at_hand) else "unavailable"
+                if state == "revoked" and entry.get("revoking"):
+                    with contextlib.suppress(LockBusy, Unavailable, OSError):
+                        confirm_revoked(data_dir, label, entry["revoking"])
+            else:
+                state = "revoked" if entry.get("revoked") is True else "unavailable"
+    except (Unavailable, Ambiguous):
         return "unavailable", []
-    listed = {key_id(k) for k in keys if k.strip()}
-    held = [k for k, p in policies.items() if p.get("label") == label]
-    if len(held) > 1:
-        return "unavailable", []
-    if held and key_id(held[0]) in listed:
-        state = "active"
-    elif recorded is None and not held:
-        state = "unavailable"
-    elif recorded in listed:
-        state = "unavailable"
-    else:
-        state = "revoked"
     rows = []
     if state != "unavailable":
         try:
@@ -610,10 +676,36 @@ def outside_remove(env, data_dir, template_dir):
 
 # ---- generic management calls ------------------------------------------------------------
 
-def known_secrets(env, data_dir):
-    """Values that never leave in a generic answer whatever field holds them: the management secret, and the
-    enrollment's address, host and key."""
+def credential_values(doc):
+    """Every client key a config's access lists (the guard key among them), every key a policy is named by, and the
+    management secret as the hub stores it (its hash)."""
+    values = set()
+    access = doc.get("access") if isinstance(doc, dict) and isinstance(doc.get("access"), dict) else {}
+    keys = access.get("api-keys")
+    values |= {k.strip() for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
+    policies = access.get("api-key-policies")
+    values |= {k.strip() for k in policies if isinstance(k, str)} if isinstance(policies, dict) else set()
+    management = doc.get("management") if isinstance(doc, dict) and isinstance(doc.get("management"), dict) else {}
+    if isinstance(management.get("secret-key"), str):
+        values.add(management["secret-key"].strip())
+    return values
+
+
+def known_secrets(env, data_dir, management):
+    """Values that never leave in a generic answer, whatever field or shape holds them: every client key and policy
+    key of the saved config and of the hub's access (the guard key among them), the management secret and its stored
+    hash, and the enrollment's address, host and key. Unavailable when the saved config cannot be read: without its
+    keys, nothing could be redacted by value."""
     values = {env.get("CENTRAL_HUB_MANAGEMENT_SECRET", "").strip()}
+    try:
+        saved = hubconfig.parse(hubconfig.read_shared(os.path.join(data_dir, "config.yaml")), "the saved config")
+    except (OSError, hubconfig.Refused):
+        raise Unavailable("the saved config cannot be read, so its keys cannot be redacted (reveal prints the answer "
+                          "in the clear)")
+    values |= credential_values(saved)
+    with contextlib.suppress(Unavailable):
+        access, _ = management.get("/v8/management/config/access")
+        values |= credential_values({"access": access})
     try:
         record = hubconfig.read_record(data_dir)
     except hubconfig.Refused:
@@ -625,12 +717,16 @@ def known_secrets(env, data_dir):
 
 
 def redact(node, name="", values=()):
-    """node with every credential shown as <redacted>: the value of any field named for one, every client key (the
-    access list, and the policies' names), and any known secret inside any other string."""
+    """node with every credential shown as <redacted>, at every depth, the root included: the value of any field
+    named for one, and any known secret (every client key, the management secret and its hash, the enrollment's
+    values) inside any string, a field's name included. A field named by a credential (a policy's key) shows as
+    <key N>."""
     if isinstance(node, dict):
         out = {}
         for i, (key, value) in enumerate(node.items(), 1):
-            shown = "<key %d>" % i if name == "api-key-policies" else redact(key, "", values)
+            shown = redact(key, "", values) if isinstance(key, str) else key
+            if name == "api-key-policies" or shown != key:
+                shown = "<key %d>" % i
             out[shown] = redact(value, str(key), values)
         return out
     if isinstance(node, list):
@@ -645,21 +741,27 @@ def redact(node, name="", values=()):
 
 def management_call(env, data_dir, method, path, reveal=False):
     """One generic management call (body from stdin for a write); prints the answer, redacted unless reveal.
-    Returns the exit code: 0 for a 2xx answer, 1 otherwise."""
+    Returns the exit code: 0 for a 2xx answer, 1 otherwise. An answer that is not JSON (YAML, text) is printed only
+    by reveal: its credentials cannot be told apart field by field."""
     if not path.startswith("/") or any(ch.isspace() for ch in path):
         raise hubconfig.Refused("the path is not a management path")
     data = sys.stdin.read().encode() if method in ("POST", "PUT", "PATCH") else None
-    status, text, _ = Management(env).call(method, path, data=data, raw=True)
+    management = Management(env)
+    status, text, _ = management.call(method, path, data=data, raw=True)
     try:
-        body = json.loads(text) if text else None
-        shown = json.dumps(body if reveal else redact(body, "", known_secrets(env, data_dir)), indent=2)
+        body, is_json = (json.loads(text) if text else None), True
     except ValueError:
-        decoded = text.decode("utf-8", "replace")
-        shown = decoded if reveal else redact(decoded, "", known_secrets(env, data_dir))
+        body, is_json = None, False
     if reveal:
         print("reveal: this answer holds credentials in the clear; keep it off every screen share, paste and log",
               file=sys.stderr)
-    print(shown)
+        print(json.dumps(body, indent=2) if is_json else text.decode("utf-8", "replace"))
+    elif not is_json:
+        print("refused: the answer (HTTP %d) is not JSON, so its credentials cannot be redacted field by field: "
+              "read it with reveal %s" % (status, path), file=sys.stderr)
+        return 1
+    else:
+        print(json.dumps(redact(body, "", known_secrets(env, data_dir, management)), indent=2))
     return 0 if 200 <= status < 300 else 1
 
 

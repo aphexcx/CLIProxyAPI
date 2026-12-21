@@ -1441,6 +1441,28 @@ func TestBootWritesNeverTouchAPlantedTemporaryName(t *testing.T) {
 	}
 }
 
+func TestBootRemovesWhatAnInterruptedWriteOfTheIssueRecordLeft(t *testing.T) {
+	// F6: the issue record (box-keys.json) is written through a temporary file of its own like every other volume
+	// file, and may hold a key while a revoke waits for the running hub: boot sweeps what an interrupted write left
+	// of it, as it does for the config's.
+	b := newBoot(t)
+	if errMkdir := os.MkdirAll(b.dataDir, 0o700); errMkdir != nil {
+		t.Fatalf("mkdir: %v", errMkdir)
+	}
+	left := []string{"box-keys.json.a1b2c3d4.tmp", "config.yaml.e5f6g7h8.tmp"}
+	for _, name := range left {
+		if errWrite := os.WriteFile(filepath.Join(b.dataDir, name), []byte(`{"box-one":{"key":"x"}}`), 0o600); errWrite != nil {
+			t.Fatalf("write %s: %v", name, errWrite)
+		}
+	}
+	b.mustRun()
+	for _, name := range left {
+		if _, errStat := os.Lstat(filepath.Join(b.dataDir, name)); !os.IsNotExist(errStat) {
+			t.Fatalf("boot left %s on the volume: %v", name, errStat)
+		}
+	}
+}
+
 func TestAnEnrollmentKeyIsWrittenExactlyAsSaved(t *testing.T) {
 	// C20: a key may hold "@...@"; the render fills the template's own markers once and never the values.
 	for _, key := range []string{"sk-@OUTSIDE_PREFIX@-abcdefgh", "sk-@NOT_A_MARKER@-abcdefgh", "sk-@OUTSIDE_API_KEY@@x"} {

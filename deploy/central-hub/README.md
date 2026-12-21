@@ -74,8 +74,9 @@ operator's hands, and two sources could disagree.
 On the volume: `/data/config.yaml` (0600), `/data/config.yaml.prev` (never
 with an outside group in it), `/data/config.yaml.client-key-usage` (the hub's
 usage ledger), `/data/auths/` (the seats and the hub's `kv.db`),
-`/data/outside.json` (the enrollment, 0600), `/data/box-keys.json` (for each
-label `key-issue` used, the SHA-256 of its key, never the key), and the door's
+`/data/outside.json` (the enrollment, 0600), `/data/box-keys.json` (0600: for
+each label `key-issue` used, the SHA-256 of its key, and the key itself only
+while a revoke of it waits for the running hub to refuse it), and the door's
 `/data/door-access.log`, `/data/invitation.json` and `/data/admin.lock`. No
 error logs and no request logs: the config turns error logs off
 (`disable-error-logs: true`), because the hub forces one on any API error even
@@ -411,19 +412,34 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v8/management/obs
   must be a seat group, `<provider>-oauth`. A label in use is refused.
 - **`key-revoke LABEL`** removes the label's key and policy in one change
   (If-Match), and reads back that both are gone. The label's key is the one its
-  policy names and the one `key-issue` recorded for it in `box-keys.json` (a
-  management write may have removed or relabelled its policy while the key
-  serves). A policy whose key an older road deleted alone is removed the same
-  way and never blocks another command. The door refuses the key at once (it
-  reads the saved file); `revoked` is printed only once the running hub
-  refuses it too (within 20 seconds; else `unavailable`, exit 3). An absent
-  label succeeds.
-- **`key-status LABEL`** prints `active`, `revoked` or `unavailable` (management
-  did not answer, the state does not read consistent, a label never issued
-  here, or a key issued as the label that still serves without its policy or
-  under another label); **`unavailable` never certifies a revocation**. Then
-  the label's month-to-date use, one line per group and model, against its
-  cap.
+  policy names, or the one `key-issue` recorded for it in `box-keys.json` (a
+  management write may have removed its policy while the key serves). When
+  more than one key answers to the label (two policies carry it, or its policy
+  names another key than the recorded one), nothing is revoked: the refusal
+  names the label and the count, and the operator settles it by hand. A
+  policy whose key an older road deleted alone is removed the same way and
+  never blocks another command. The door refuses the key at once (it reads the
+  saved file); `revoked` is printed only once the running hub refuses it too
+  (within 20 seconds; else `unavailable`, exit 3, and the revoke stays
+  pending: the next `key-revoke` or `key-status` of the label asks the running
+  hub again, and a `key-issue` of the label waits for it). An absent label
+  succeeds.
+- **`key-status LABEL`** prints `active` (the label's policy names a listed
+  key), `revoked` (no listed key is the label's, and the running hub refuses
+  its key: asked again now while a revoke is pending, or confirmed by the
+  revoke) or `unavailable` (management did not answer, the state does not
+  read consistent, a label never issued here, more than one key answering to
+  it, a key issued as the label that still serves without its policy, or a
+  key removed by a management write that no revoke confirmed);
+  **`unavailable` never certifies a revocation**. Then the label's
+  month-to-date use, one line per group and model, against its cap. Keys
+  issued before `box-keys.json` existed have no record: while their policy
+  stands, status and revoke follow it (`active`, then `revoked` once a revoke
+  here is confirmed); a label whose key was revoked or deleted before the
+  record existed reads `unavailable`.
+- A `key-issue` whose change the hub did not answer leaves no record and
+  prints no key: the hub may have saved it, so `key-status LABEL` tells
+  (`active`: run `key-revoke LABEL`).
 - Every change takes `/data/admin.lock`, **waiting at most five seconds** for
   another change or an enrollment, then refuses plainly (`busy ...; nothing
   changed; retry`, exit 75). No stream holds the lock: the hub takes key
@@ -437,10 +453,15 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v8/management/obs
   issued), read from stdin, in one guarded change, never the last usable key;
   it refuses a labelled key (`key-revoke` removes its policy with it).
 - `get <path>` prints a management answer with every credential as
-  `<redacted>` (keys, client keys, addresses, the enrollment's values anywhere
-  in it); `reveal <path>` prints it in the clear, with a warning. `post`,
-  `put`, `patch` (stdin as JSON) and `delete` (a PUT replaces a whole list)
-  print their answers redacted too. `fly proxy` is not an admin road: through
+  `<redacted>`, whatever its shape (a bare list, string or object included):
+  any field named for a credential, and by value at every depth every client
+  key and policy key (the guard key among them), the management secret and its
+  stored hash, and the enrollment's values. An answer that is not JSON
+  (`config.yaml`, text) is refused with a pointer to `reveal`: its credentials
+  cannot be told apart field by field. `reveal <path>` prints any answer in
+  the clear, with a warning. `post`, `put`, `patch` (stdin as JSON) and
+  `delete` (a PUT replaces a whole list) print their answers the same way.
+  `fly proxy` is not an admin road: through
   it a caller is not loopback, and the door refuses every management path
   anyway.
 

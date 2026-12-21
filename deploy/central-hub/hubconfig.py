@@ -86,6 +86,9 @@ OTHER_SOURCE = re.compile(r"(?i)HOME_JWT|(PGSTORE|GITSTORE|OBJECTSTORE)_.+")
 # The enrollment: the outside endpoint's address, key and API format, saved
 # by the door on the volume. It is the outside group's one source.
 RECORD_NAME = "outside.json"
+# The admin road's issue record (hubadmin.py): for each label key-issue used, the SHA-256 of its key, and the key
+# itself only while a revoke of it waits for the running hub.
+ISSUED_NAME = "box-keys.json"
 # The two secrets that carried the outside group before the enrollment page.
 # They are retired: with them set, the outside key would pass through an
 # operator's hands, and there would be two sources that can disagree.
@@ -873,8 +876,8 @@ def remove_file(path):
 
 def remove_stale_temporaries(data_dir):
     """Remove what an interrupted write_0600 left in the volume's top folder (it may hold a value since replaced)."""
-    stale = re.compile(r"(config\.yaml|config\.yaml\.prev|%s|%s|invitation\.json)\.[A-Za-z0-9_]{8}\.tmp"
-                       % (re.escape(RECORD_NAME), re.escape(METER_NAME)))
+    stale = re.compile(r"(config\.yaml|config\.yaml\.prev|%s|%s|%s|invitation\.json)\.[A-Za-z0-9_]{8}\.tmp"
+                       % (re.escape(RECORD_NAME), re.escape(METER_NAME), re.escape(ISSUED_NAME)))
     for name in os.listdir(data_dir):
         path = os.path.join(data_dir, name)
         if stale.fullmatch(name) and stat.S_ISREG(os.lstat(path).st_mode):

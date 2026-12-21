@@ -55,6 +55,8 @@ BOX_KEY = "box-key-" + "Z" * 40
 OTHER_KEY = "box-two-" + "Y" * 40
 NOCAP_KEY = "box-nocap-" + "X" * 40
 GUARD_KEY = "g" * 64
+# The management secret as the hub stores it (a bcrypt hash; a dummy of that shape).
+MANAGEMENT_HASH = "$2a$10$" + "h" * 53
 PUBLIC = "https://door.example.invalid"
 ROUTES = {
     "/v1/responses": {"models": {"test-model": "outside/test-model"}},
@@ -1569,6 +1571,8 @@ class FakeAdminHub:
         self.owned = {}
         self.revision = 0
         self.hold = False
+        # "before" drops an access PATCH unsaved, "after" saves it and then drops the answer.
+        self.drop_patch = None
         self.running_keys, self.running_owned = [], {}
         self.save()
 
@@ -1580,16 +1584,21 @@ class FakeAdminHub:
         self.save()
 
     def save(self):
-        doc = {"config-version": 8, "server": {"host": "127.0.0.1", "port": 8317}, "access": self.access,
-               "observability": {"logs": {"disable-error-logs": True, "request-log": False}}}
-        if self.owned:
-            doc["api-keys"] = self.owned
+        doc = self.doc()
         path = os.path.join(self.data, "config.yaml")
         with open(path + ".new", "w") as handle:
             json.dump(doc, handle)
         os.replace(path + ".new", path)
         if not self.hold:
             self.reload()
+
+    def doc(self):
+        doc = {"config-version": 8, "server": {"host": "127.0.0.1", "port": 8317}, "access": self.access,
+               "management": {"secret-key": MANAGEMENT_HASH},
+               "observability": {"logs": {"disable-error-logs": True, "request-log": False}}}
+        if self.owned:
+            doc["api-keys"] = self.owned
+        return doc
 
     def reload(self):
         self.running_keys = list(self.access["api-keys"])
@@ -1610,9 +1619,21 @@ class FakeAdminHub:
             return web.json_response({"data": [{"id": i} for i in ids]})
         if method != "GET" and r.headers.get("If-Match") not in (None, self.etag()):
             return web.json_response({"error": "changed"}, status=412)
+        # The v8 tree's other shapes of the same values: YAML, a bare list, a bare object, a bare string.
+        if path == "/v8/management/config.yaml" and method == "GET":
+            return web.Response(text=yaml_text(self.doc()), content_type="application/yaml")
+        if path == "/v8/management/config/access/api-keys" and method == "GET":
+            return web.json_response(self.access["api-keys"])
+        if path == "/v8/management/config/access/api-key-policies" and method == "GET":
+            return web.json_response(self.access["api-key-policies"])
+        if path == "/v8/management/config/management/secret-key" and method == "GET":
+            return web.json_response(MANAGEMENT_HASH)
         if path == "/v8/management/config/access":
             if method == "GET":
                 return web.json_response(self.access, headers={"ETag": self.etag()})
+            if method == "PATCH" and self.drop_patch == "before":
+                r.transport.abort()
+                return ok
             change = json.loads(body)
             if method == "PATCH":
                 for name, value in change.items():
@@ -1623,6 +1644,8 @@ class FakeAdminHub:
             else:
                 self.access = change
             self.change()
+            if method == "PATCH" and self.drop_patch == "after":
+                r.transport.abort()
             return ok
         if path == "/v8/management/config" and method == "GET":
             owned, running = json.loads(json.dumps(self.owned)), self.running_entries()
@@ -1756,17 +1779,132 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((code, out.split()[0]), (3, "unavailable"))
 
     async def test_revoke_is_certified_only_once_the_running_hub_refuses_the_key(self):
-        # C15: the saved file can change before the running hub reloads it.
-        await self.issue("box-one")
+        # C15, F6 and X7: the saved file can change before the running hub reloads it. A revoke that ended
+        # unavailable stays pending: status and a second revoke finish its check against the running hub, and say
+        # revoked only once it refuses the key.
+        key = await self.issue("box-one")
         self.hub.hold = True
         code, out, err = await self.admin("key-revoke", "box-one")
         self.assertEqual(code, 3, (out, err))
         self.assertNotIn("revoked", out)
+        code, out, _ = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (3, "unavailable"), "status certified a revoke the hub still serves")
+        code, out, err = await self.admin("key-revoke", "box-one")
+        self.assertEqual(code, 3, (out, err))
+        self.assertNotIn("absent", out)
+        self.assertNotIn("revoked", out)
         self.hub.hold = False
         self.hub.reload()
+        code, out, err = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (0, "revoked"), err)
+        code, out, err = await self.admin("key-revoke", "box-one")
+        self.assertEqual((code, out.strip()), (0, "revoked"), err)
+        with open(os.path.join(self.data, "box-keys.json")) as handle:
+            self.assertNotIn(key, handle.read(), "the record keeps a key the running hub already refuses")
         await self.issue("box-two")
         code, out, err = await self.admin("key-revoke", "box-two")
         self.assertEqual((code, out.strip()), (0, "revoked"), err)
+
+    async def test_revoke_refuses_a_label_more_than_one_key_answers_to(self):
+        # X5 and F8: two policies carrying one label (a management write or a restore), or a policy whose key is not
+        # the one key-issue recorded for its label, are two keys answering to it. Revoke deletes neither and says
+        # how many; status certifies nothing.
+        one = await self.issue("box-one")
+        two = await self.issue("box-two")
+        self.hub.access["api-key-policies"][two]["label"] = "box-one"
+        self.hub.change()
+        code, out, err = await self.admin("key-revoke", "box-one")
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("box-one", err)
+        self.assertIn("2", err)
+        self.assertNotIn(one, err + out)
+        self.assertNotIn(two, err + out)
+        self.assertIn(one, self.hub.access["api-keys"])
+        self.assertIn(two, self.hub.access["api-keys"])
+        code, out, _ = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (3, "unavailable"))
+        # A record that disagrees with the label's holder: the policy of the key issued as box-three is gone, and
+        # another listed key's policy carries the label.
+        three = await self.issue("box-three")
+        legacy = "legacy-" + "L" * 40
+        del self.hub.access["api-key-policies"][three]
+        self.hub.access["api-keys"].append(legacy)
+        self.hub.access["api-key-policies"][legacy] = {"label": "box-three", "allowed-groups": ["claude-oauth"],
+                                                       "monthly-caps": {"claude-oauth": {"tokens": 5}}}
+        self.hub.change()
+        code, out, err = await self.admin("key-revoke", "box-three")
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("box-three", err)
+        self.assertNotIn(legacy, err + out)
+        self.assertIn(three, self.hub.access["api-keys"])
+        self.assertIn(legacy, self.hub.access["api-keys"])
+        code, out, _ = await self.admin("key-status", "box-three")
+        self.assertEqual((code, out.split()[0]), (3, "unavailable"))
+
+    async def test_an_issue_the_hub_did_not_save_leaves_no_record(self):
+        # F6: a key-issue whose change did not reach a 200 save leaves no issue record, so status never calls a key
+        # nobody holds revoked. When the hub saved it and only the answer was lost, the key stands as issued:
+        # status says active, and revoke takes it.
+        self.hub.drop_patch = "before"
+        code, out, err = await self.admin("key-issue", "box-one", "1000", "claude-oauth")
+        self.assertEqual(code, 3, (out, err))
+        self.assertEqual(out.strip(), "")
+        self.assertIn("key-status box-one", err)
+        record = os.path.join(self.data, "box-keys.json")
+        if os.path.exists(record):
+            with open(record) as handle:
+                self.assertNotIn("box-one", json.load(handle))
+        code, out, _ = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (3, "unavailable"))
+        self.hub.drop_patch = "after"
+        code, out, err = await self.admin("key-issue", "box-two", "1000", "claude-oauth")
+        self.assertEqual(code, 3, (out, err))
+        self.hub.drop_patch = None
+        code, out, err = await self.admin("key-status", "box-two")
+        self.assertEqual((code, out.split()[0]), (0, "active"), err)
+        code, out, err = await self.admin("key-revoke", "box-two")
+        self.assertEqual((code, out.strip()), (0, "revoked"), err)
+
+    async def test_the_issue_record_must_be_a_private_file_of_this_user(self):
+        # F6: the record is read as the other volume files are: a regular file of this user, mode 0600 exactly.
+        await self.issue("box-one")
+        record = os.path.join(self.data, "box-keys.json")
+        for mode in (0o644, 0o640, 0o400):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(record, mode)
+                code, out, _ = await self.admin("key-status", "box-one")
+                self.assertEqual((code, out.split()[0]), (3, "unavailable"))
+                code, out, _ = await self.admin("key-issue", "box-two", "1000", "claude-oauth")
+                self.assertNotEqual(code, 0)
+        os.chmod(record, 0o600)
+        code, out, err = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (0, "active"), err)
+
+    async def test_a_generic_read_never_prints_a_key_the_secret_or_its_hash_whatever_its_shape(self):
+        # F4: without reveal, no box key, guard key, management secret or its stored hash is printed, whatever the
+        # answer's shape: a bare list, a bare object keyed by keys, a bare string, or YAML (refused, with a pointer
+        # to reveal).
+        key = await self.issue("box-one")
+        secrets_ = (key, GUARD_KEY, MANAGEMENT_HASH, "test-management-secret")
+        for path in ("/v8/management/config.yaml", "/v8/management/config/access/api-keys",
+                     "/v8/management/config/access/api-key-policies",
+                     "/v8/management/config/management/secret-key", "/v8/management/config"):
+            with self.subTest(path=path):
+                code, out, err = await self.admin("get", path)
+                for value in secrets_:
+                    self.assertNotIn(value, out)
+                if path.endswith(".yaml"):
+                    self.assertEqual(code, 1)
+                    self.assertIn("reveal", err)
+                else:
+                    self.assertEqual(code, 0, err)
+                    self.assertRegex(out, r"<redacted>|<key 1>")
+        code, out, err = await self.admin("reveal", "/v8/management/config/access/api-keys")
+        self.assertEqual(code, 0, err)
+        self.assertIn(key, out)
+        code, out, err = await self.admin("reveal", "/v8/management/config.yaml")
+        self.assertEqual(code, 0, err)
+        self.assertIn(MANAGEMENT_HASH, out)
 
     async def test_apply_reads_the_enrollment_under_the_lock(self):
         # C13 and N7: an apply that read the enrollment before it took the lock could write back a group that an
