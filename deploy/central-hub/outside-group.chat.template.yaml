@@ -1,0 +1,15 @@
+# The outside group in the OpenAI Chat Completions format (hubconfig.py): an
+# OpenAI-compatible group named outside, whose credential group is
+# openai-compatible-outside-api-key. It serves only the models
+# CENTRAL_HUB_OUTSIDE_MODELS names, behind the prefix, and the hub never
+# retries it on its own.
+api-keys:
+  openai-compatibility:
+    - name: "outside"
+      base-url: @OUTSIDE_BASE_URL@
+      prefix: @OUTSIDE_PREFIX@
+      priority: @OUTSIDE_PRIORITY@
+      request-retry: 0
+      models: @OUTSIDE_MODELS@
+      keys:
+        - api-key: @OUTSIDE_API_KEY@

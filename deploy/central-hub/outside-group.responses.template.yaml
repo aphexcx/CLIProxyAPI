@@ -1,0 +1,15 @@
+# The outside group in the OpenAI Responses format (hubconfig.py): a Codex
+# API-key group, whose credential group is codex-api-key whatever its name,
+# so it must stay the only Codex API-key group on this hub (the boot check
+# refuses any other). It serves only the models CENTRAL_HUB_OUTSIDE_MODELS
+# names, behind the prefix, and the hub never retries it on its own.
+api-keys:
+  codex:
+    - name: "outside"
+      base-url: @OUTSIDE_BASE_URL@
+      prefix: @OUTSIDE_PREFIX@
+      priority: @OUTSIDE_PRIORITY@
+      request-retry: 0
+      models: @OUTSIDE_MODELS@
+      keys:
+        - api-key: @OUTSIDE_API_KEY@

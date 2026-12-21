@@ -5,6 +5,9 @@ package centralhub
 
 import (
 	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +15,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const testManagementSecret = "test-management-secret"
@@ -67,6 +74,31 @@ func newBoot(t *testing.T) *boot {
 }
 
 func (b *boot) configPath() string { return filepath.Join(b.dataDir, "config.yaml") }
+
+// enroll writes the outside endpoint's enrollment on the volume, as the
+// door's enrollment page saves it: outside.json, mode 0600.
+func (b *boot) enroll(shape, key string) {
+	b.t.Helper()
+	if errMkdir := os.MkdirAll(b.dataDir, 0o700); errMkdir != nil {
+		b.t.Fatalf("mkdir: %v", errMkdir)
+	}
+	record := `{"shape":"` + shape + `","base-url":"` + testOutsideURL + `","api-key":"` + key + `"}`
+	path := filepath.Join(b.dataDir, "outside.json")
+	if errWrite := os.WriteFile(path, []byte(record), 0o600); errWrite != nil {
+		b.t.Fatalf("write enrollment: %v", errWrite)
+	}
+	if errChmod := os.Chmod(path, 0o600); errChmod != nil {
+		b.t.Fatalf("chmod enrollment: %v", errChmod)
+	}
+}
+
+// unenroll removes the enrollment from the volume.
+func (b *boot) unenroll() {
+	b.t.Helper()
+	if errRemove := os.Remove(filepath.Join(b.dataDir, "outside.json")); errRemove != nil {
+		b.t.Fatalf("remove enrollment: %v", errRemove)
+	}
+}
 
 // run runs the entrypoint once in prepare-only mode and returns its output.
 func (b *boot) run() (string, error) {
@@ -157,6 +189,9 @@ func TestFirstBootRendersConfigWithMode0600(t *testing.T) {
 	if cfg.RemoteManagement.AllowRemote {
 		t.Fatal("allow-remote is true")
 	}
+	if cfg.Host != "127.0.0.1" {
+		t.Fatalf("server.host = %q, want loopback only (the door is the public listener)", cfg.Host)
+	}
 	if !cfg.RemoteManagement.DisableControlPanel {
 		t.Fatal("the control panel is enabled")
 	}
@@ -175,8 +210,8 @@ func TestFirstBootRendersConfigWithMode0600(t *testing.T) {
 	if !cfg.ForceModelPrefix {
 		t.Fatal("force-model-prefix is off")
 	}
-	if cfg.ErrorLogsMaxFiles <= 0 || cfg.ErrorLogsMaxFiles > 5 {
-		t.Fatalf("error-logs-max-files = %d, want a small positive number", cfg.ErrorLogsMaxFiles)
+	if !cfg.DisableErrorLogs {
+		t.Fatal("error logs are on: the hub would write the prompt and the upstream address to the volume on an API error")
 	}
 	if !cfg.UsageStatisticsEnabled {
 		t.Fatal("usage statistics are off")
@@ -271,10 +306,9 @@ func TestSecondBootKeepsAddedClientKeyAndSeatByteForByte(t *testing.T) {
 	}
 }
 
-func TestOutsideBlockFollowsTheSecrets(t *testing.T) {
+func TestOutsideBlockFollowsTheEnrollment(t *testing.T) {
 	b := newBoot(t)
-	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.enroll("messages", testOutsideKey1)
 	b.mustRun()
 
 	cfg := b.load()
@@ -283,7 +317,10 @@ func TestOutsideBlockFollowsTheSecrets(t *testing.T) {
 	}
 	got := cfg.ClaudeKey[0]
 	if got.BaseURL != testOutsideURL || got.APIKey != testOutsideKey1 || got.Prefix == "" {
-		t.Fatalf("outside group = base-url %q, prefix %q; want the secrets' values and a prefix", got.BaseURL, got.Prefix)
+		t.Fatalf("outside group = base-url %q, prefix %q; want the enrollment's values and a prefix", got.BaseURL, got.Prefix)
+	}
+	if got.Outside {
+		t.Fatal("the messages group is marked outside: the hub would drop its error events before the door reads them")
 	}
 	cfg = b.hubStart()
 	boxKey := strings.Repeat("cd", 32)
@@ -291,7 +328,7 @@ func TestOutsideBlockFollowsTheSecrets(t *testing.T) {
 	// The hub's own save regroups the block; the next boot must still own it.
 	b.hubSave(cfg)
 
-	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey2
+	b.enroll("messages", testOutsideKey2)
 	b.mustRun()
 	cfg = b.load()
 	if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].APIKey != testOutsideKey2 {
@@ -304,12 +341,11 @@ func TestOutsideBlockFollowsTheSecrets(t *testing.T) {
 		t.Fatalf("no previous config kept beside the new one: %v", errStat)
 	}
 
-	delete(b.env, "CENTRAL_HUB_OUTSIDE_BASE_URL")
-	delete(b.env, "CENTRAL_HUB_OUTSIDE_API_KEY")
+	b.unenroll()
 	b.mustRun()
 	cfg = b.load()
 	if len(cfg.ClaudeKey) != 0 {
-		t.Fatalf("after the secrets were removed: %d claude API-key entries, want none", len(cfg.ClaudeKey))
+		t.Fatalf("after the enrollment was removed: %d claude API-key entries, want none", len(cfg.ClaudeKey))
 	}
 	if text := string(b.read()); strings.Contains(text, "outside.example.invalid") || strings.Contains(text, "test-outside-key") {
 		t.Fatalf("the outside group's values remain in the config:\n%s", text)
@@ -319,13 +355,197 @@ func TestOutsideBlockFollowsTheSecrets(t *testing.T) {
 	}
 }
 
-func TestOneOutsideSecretAloneAddsNoBlock(t *testing.T) {
-	b := newBoot(t)
-	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-	b.mustRun()
-	if n := len(b.load().ClaudeKey); n != 0 {
-		t.Fatalf("claude API-key entries = %d with only one outside secret, want none", n)
+func TestRetiredOutsideSecretsRefuseTheStart(t *testing.T) {
+	// The outside group has one source, the enrollment on the volume: the two
+	// secrets that carried it before would put the key through an operator's
+	// hands and could disagree with it.
+	for _, name := range []string{"CENTRAL_HUB_OUTSIDE_BASE_URL", "CENTRAL_HUB_OUTSIDE_API_KEY"} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env[name] = "x"
+			out, errRun := b.run()
+			if errRun == nil {
+				t.Fatalf("entrypoint succeeded with %s set:\n%s", name, out)
+			}
+			if !strings.Contains(out, "enrollment on the volume") {
+				t.Fatalf("the refusal does not name the one source:\n%s", out)
+			}
+			if _, errStat := os.Stat(b.configPath()); !os.IsNotExist(errStat) {
+				t.Fatalf("a config was written with %s set: %v", name, errStat)
+			}
+		})
 	}
+}
+
+func TestEachOutsideShapeIsItsOwnGroup(t *testing.T) {
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model-a,test-model-b"
+	b.env["CENTRAL_HUB_OUTSIDE_THINKING_LEVELS"] = "low,high"
+	b.enroll("responses", testOutsideKey1)
+	b.mustRun()
+	cfg := b.load()
+	if len(cfg.ClaudeKey) != 0 || len(cfg.OpenAICompatibility) != 0 || len(cfg.CodexKey) != 1 {
+		t.Fatalf("responses: claude %d, codex %d, openai-compatibility %d; want the one codex group",
+			len(cfg.ClaudeKey), len(cfg.CodexKey), len(cfg.OpenAICompatibility))
+	}
+	codex := cfg.CodexKey[0]
+	if codex.BaseURL != testOutsideURL || codex.APIKey != testOutsideKey1 || codex.Prefix != "outside" {
+		t.Fatalf("responses group = base-url %q, prefix %q", codex.BaseURL, codex.Prefix)
+	}
+	if len(codex.Models) != 2 || codex.Models[0].Name != "test-model-a" || codex.Models[0].Alias != "test-model-a" ||
+		codex.Models[0].Thinking == nil || len(codex.Models[0].Thinking.Levels) != 2 {
+		t.Fatalf("responses models = %+v, want the two names with their thinking levels", codex.Models)
+	}
+	if codex.RequestRetry == nil || *codex.RequestRetry != 0 {
+		t.Fatal("the responses group may be retried by the hub on its own")
+	}
+	cfg = b.hubStart()
+	b.hubSave(cfg)
+
+	// A later boot with another format replaces the group whole.
+	b.enroll("chat", testOutsideKey2)
+	b.mustRun()
+	cfg = b.load()
+	if len(cfg.ClaudeKey) != 0 || len(cfg.CodexKey) != 0 || len(cfg.OpenAICompatibility) != 1 {
+		t.Fatalf("chat: claude %d, codex %d, openai-compatibility %d; want the one compatible group",
+			len(cfg.ClaudeKey), len(cfg.CodexKey), len(cfg.OpenAICompatibility))
+	}
+	compat := cfg.OpenAICompatibility[0]
+	if compat.Name != "outside" || compat.BaseURL != testOutsideURL || compat.Prefix != "outside" ||
+		len(compat.APIKeyEntries) != 1 || compat.APIKeyEntries[0].APIKey != testOutsideKey2 || len(compat.Models) != 2 {
+		t.Fatalf("chat group = name %q, base-url %q, prefix %q, %d keys, %d models", compat.Name, compat.BaseURL,
+			compat.Prefix, len(compat.APIKeyEntries), len(compat.Models))
+	}
+	if strings.Contains(string(b.read()), testOutsideKey1) {
+		t.Fatal("the responses group's key remains after the format changed")
+	}
+
+	b.enroll("messages", testOutsideKey1)
+	b.mustRun()
+	cfg = b.load()
+	if len(cfg.ClaudeKey) != 1 || len(cfg.CodexKey) != 0 || len(cfg.OpenAICompatibility) != 0 {
+		t.Fatalf("messages: claude %d, codex %d, openai-compatibility %d; want the one claude group",
+			len(cfg.ClaudeKey), len(cfg.CodexKey), len(cfg.OpenAICompatibility))
+	}
+}
+
+func TestResponsesAndChatNeedTheirModels(t *testing.T) {
+	for _, shape := range []string{"responses", "chat"} {
+		t.Run(shape, func(t *testing.T) {
+			b := newBoot(t)
+			b.enroll(shape, testOutsideKey1)
+			out := b.mustRun()
+			cfg := b.load()
+			if len(cfg.CodexKey)+len(cfg.OpenAICompatibility)+len(cfg.ClaudeKey) != 0 {
+				t.Fatalf("%s with no models: an outside group was written", shape)
+			}
+			if !strings.Contains(out, "outside group not applied") || !strings.Contains(out, "CENTRAL_HUB_OUTSIDE_MODELS") {
+				t.Fatalf("%s with no models: the log does not say why:\n%s", shape, out)
+			}
+		})
+	}
+}
+
+func TestOutsideModelsTheHubCannotPublishAddNoGroup(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"model auto":                {"CENTRAL_HUB_OUTSIDE_MODELS": "auto"},
+		"a model with a slash":      {"CENTRAL_HUB_OUTSIDE_MODELS": "team/model"},
+		"a suffix":                  {"CENTRAL_HUB_OUTSIDE_MODELS": "model(high)"},
+		"the prefix equals a model": {"CENTRAL_HUB_OUTSIDE_MODELS": "test-model", "CENTRAL_HUB_OUTSIDE_PREFIX": "test-model"},
+		"a model twice":             {"CENTRAL_HUB_OUTSIDE_MODELS": "test-model,TEST-MODEL"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			for key, value := range env {
+				b.env[key] = value
+			}
+			b.enroll("responses", testOutsideKey1)
+			out := b.mustRun()
+			if n := len(b.load().CodexKey); n != 0 {
+				t.Fatalf("%s: codex entries = %d, want none", name, n)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("%s: the log does not say the outside group was not applied:\n%s", name, out)
+			}
+		})
+	}
+}
+
+func TestEnrollmentMustBeAPrivateFile(t *testing.T) {
+	b := newBoot(t)
+	b.enroll("messages", testOutsideKey1)
+	if errChmod := os.Chmod(filepath.Join(b.dataDir, "outside.json"), 0o644); errChmod != nil {
+		t.Fatalf("chmod: %v", errChmod)
+	}
+	out := b.mustRun()
+	if n := len(b.load().ClaudeKey); n != 0 {
+		t.Fatalf("an enrollment readable by others was applied (%d entries)", n)
+	}
+	if !strings.Contains(out, "outside group not applied") {
+		t.Fatalf("the log does not say the outside group was not applied:\n%s", out)
+	}
+}
+
+func TestBootNeverRemovesAGroupItDidNotWrite(t *testing.T) {
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+	b.enroll("responses", testOutsideKey1)
+	b.mustRun()
+	cfg := b.hubStart()
+	// A second Codex API-key group, added by hand: it would share the outside
+	// group's credential group (codex-api-key).
+	cfg.CodexKey = append(cfg.CodexKey, config.CodexKey{APIKey: "test-other-key", BaseURL: "https://other.example.invalid"})
+	b.hubSave(cfg)
+	before := b.read()
+	b.unenroll()
+	// Boot can neither remove the group nor start on it: it refuses to start.
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("boot started a hub whose api-keys holds a group it did not write:\n%s", out)
+	}
+	if after := b.read(); !bytes.Equal(before, after) {
+		t.Fatalf("boot changed a config whose api-keys holds a group it did not write:\n%s", after)
+	}
+	if !strings.Contains(out, "without the outside prefix") {
+		t.Fatalf("the log does not name the group it does not own:\n%s", out)
+	}
+}
+
+func TestBootRefusesAHubListeningBeyondLoopback(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	cfg := b.hubStart()
+	cfg.Host = ""
+	b.hubSave(cfg)
+	if out, errRun := b.run(); errRun == nil {
+		t.Fatalf("entrypoint succeeded on a config whose hub listens on every address:\n%s", out)
+	}
+}
+
+func TestBootRefusesDoorRoutesItCannotPass(t *testing.T) {
+	for name, routes := range map[string]string{
+		"not JSON":              `{`,
+		"a route it cannot end": `{"/v1/completions":{"models":{"m":"m"}}}`,
+		"a management path":     `{"/v0/management/config":{"models":{"m":"m"}}}`,
+		"model auto":            `{"/v1/responses":{"models":{"auto":"outside/m"}}}`,
+		"auto behind a prefix":  `{"/v1/responses":{"models":{"m":"outside/auto"}}}`,
+		"no models":             `{"/v1/responses":{"models":{}}}`,
+		"the authorization":     `{"/v1/messages":{"models":{"m":"m"},"headers":["authorization"]}}`,
+		"a forwarded header":    `{"/v1/messages":{"models":{"m":"m"},"headers":["x-forwarded-for"]}}`,
+		"another field":         `{"/v1/responses":{"models":{"m":"m"},"path":"/v0/management"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_DOOR_ROUTES"] = routes
+			if out, errRun := b.run(); errRun == nil {
+				t.Fatalf("entrypoint succeeded with door routes %s:\n%s", routes, out)
+			}
+		})
+	}
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_DOOR_ROUTES"] = `{"/v1/responses":{"models":{"test-model":"outside/test-model"}},` +
+		`"/v1/messages":{"models":{"claude-test":"claude-test"},"headers":["anthropic-version","anthropic-beta"]}}`
+	b.mustRun()
 }
 
 func TestUnparsableTemplateLeavesThePreviousFile(t *testing.T) {
@@ -348,15 +568,14 @@ func TestUnparsableTemplateLeavesThePreviousFile(t *testing.T) {
 		t.Fatalf("write broken template: %v", errWrite)
 	}
 	b.env["CENTRAL_HUB_TEMPLATE_DIR"] = broken
-	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.enroll("messages", testOutsideKey1)
 	out := b.mustRun()
 
 	if after := b.read(); !bytes.Equal(before, after) {
 		t.Fatalf("a candidate that does not parse replaced the config:\n%s", after)
 	}
-	if !strings.Contains(out, "previous config") {
-		t.Fatalf("the log does not say it starts on the previous config:\n%s", out)
+	if !strings.Contains(out, "outside group not applied") || !strings.Contains(out, "without an outside group") {
+		t.Fatalf("the log does not say the hub starts without an outside group:\n%s", out)
 	}
 }
 
@@ -388,8 +607,7 @@ func TestRenderedConfigNeverOpensManagement(t *testing.T) {
 	for _, withOutside := range []bool{false, true} {
 		b := newBoot(t)
 		if withOutside {
-			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.enroll("messages", testOutsideKey1)
 		}
 		b.mustRun()
 		for i, line := range strings.Split(string(b.read()), "\n") {
@@ -461,8 +679,7 @@ func filesHolding(t *testing.T, dir, needle string) []string {
 
 func TestFirstBootWithOutsideGroupLeavesNoPlaintextSecret(t *testing.T) {
 	b := newBoot(t)
-	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.enroll("messages", testOutsideKey1)
 	b.mustRun()
 
 	if _, errStat := os.Lstat(b.configPath() + ".prev"); !os.IsNotExist(errStat) {
@@ -482,8 +699,7 @@ func TestPreviousConfigNeverKeepsAnUnhashedSecret(t *testing.T) {
 	b.mustRun()
 	// The hub never started (so never hashed the secret); the next boot adds
 	// the outside group.
-	b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-	b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+	b.enroll("messages", testOutsideKey1)
 	b.mustRun()
 	if n := len(b.load().ClaudeKey); n != 1 {
 		t.Fatalf("claude API-key entries = %d, want the outside group", n)
@@ -498,8 +714,7 @@ func TestOutsidePrefixMustBeOneSafeSegment(t *testing.T) {
 	for _, prefix := range []string{"team/outside", "///", "/outside", "out side", "out:side", "claude-sonnet-5-5", "Claude"} {
 		t.Run(prefix, func(t *testing.T) {
 			b := newBoot(t)
-			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.enroll("messages", testOutsideKey1)
 			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = prefix
 			out := b.mustRun()
 			if n := len(b.load().ClaudeKey); n != 0 {
@@ -516,8 +731,7 @@ func TestOutsidePrefixMustBeOneSafeSegment(t *testing.T) {
 	for _, prefix := range []string{"outside", "outside.v2_b-1"} {
 		t.Run(prefix, func(t *testing.T) {
 			b := newBoot(t)
-			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.enroll("messages", testOutsideKey1)
 			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = prefix
 			b.mustRun()
 			cfg := b.load()
@@ -547,8 +761,7 @@ func TestOutsidePriorityTheHubCannotReadAddsNoGroup(t *testing.T) {
 	for _, priority := range []string{"9223372036854775808", "-9223372036854775809", "99999999999999999999999", "1.5", "+1"} {
 		t.Run(priority, func(t *testing.T) {
 			b := newBoot(t)
-			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.enroll("messages", testOutsideKey1)
 			b.env["CENTRAL_HUB_OUTSIDE_PRIORITY"] = priority
 			out := b.mustRun()
 			if n := len(b.load().ClaudeKey); n != 0 {
@@ -562,8 +775,7 @@ func TestOutsidePriorityTheHubCannotReadAddsNoGroup(t *testing.T) {
 	for priority, want := range map[string]int{"-9223372036854775808": -9223372036854775808, "9223372036854775807": 9223372036854775807, "08": 8, "-3": -3} {
 		t.Run(priority, func(t *testing.T) {
 			b := newBoot(t)
-			b.env["CENTRAL_HUB_OUTSIDE_BASE_URL"] = testOutsideURL
-			b.env["CENTRAL_HUB_OUTSIDE_API_KEY"] = testOutsideKey1
+			b.enroll("messages", testOutsideKey1)
 			b.env["CENTRAL_HUB_OUTSIDE_PRIORITY"] = priority
 			b.mustRun()
 			cfg := b.load()
@@ -677,4 +889,265 @@ func TestAdminKeyDeleteRefusesWhenNoOtherKeyWouldRemain(t *testing.T) {
 	if errRun != nil || mutations != "mutation\n" {
 		t.Fatalf("key-delete with another key left: err %v, mutations %q\n%s", errRun, mutations, out)
 	}
+}
+
+// errorLogsAfterOneUpstreamError sends one call through the hub's
+// request-logging middleware, set up as the hub's server sets it up from these
+// three settings, and answers it as a failed upstream call (the body names the
+// outside address and key, the request holds a prompt). It returns the error
+// log files left behind.
+func errorLogsAfterOneUpstreamError(t *testing.T, requestLog bool, maxFiles int, disabled bool) []string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	logsDir := t.TempDir()
+	requestLogger := logging.NewFileRequestLogger(requestLog, logsDir, "", maxFiles)
+	requestLogger.SetErrorLogsDisabled(disabled)
+	router := gin.New()
+	router.Use(middleware.RequestLoggingMiddleware(requestLogger))
+	router.POST("/v1/messages", func(c *gin.Context) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": "upstream " + testOutsideURL + " refused " + testOutsideKey1}})
+	})
+	body := `{"model":"outside/test-model","stream":true,"messages":[{"role":"user","content":"a private prompt"}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(httptest.NewRecorder(), request)
+	found, errGlob := filepath.Glob(filepath.Join(logsDir, "error-*.log"))
+	if errGlob != nil {
+		t.Fatalf("glob: %v", errGlob)
+	}
+	return found
+}
+
+func TestRenderedConfigWritesNoErrorLog(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	cfg := b.load()
+	// The control: with error logs on, the hub forces one on an API error even
+	// with request-log off, prompt and address included.
+	if n := len(errorLogsAfterOneUpstreamError(t, cfg.RequestLog, cfg.ErrorLogsMaxFiles, false)); n == 0 {
+		t.Fatal("control: with error logs on, the middleware wrote no error log (this test would prove nothing)")
+	}
+	if found := errorLogsAfterOneUpstreamError(t, cfg.RequestLog, cfg.ErrorLogsMaxFiles, cfg.DisableErrorLogs); len(found) != 0 {
+		t.Fatalf("the rendered config lets the hub write error logs: %v", found)
+	}
+}
+
+func TestBootRefusesErrorLogsTurnedOn(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	b.hubSave(b.hubStart())
+	// The hub's own save keeps the switch; a hand edit turns it off.
+	on := bytes.Replace(b.read(), []byte("disable-error-logs: true"), []byte("disable-error-logs: false"), 1)
+	if bytes.Equal(on, b.read()) {
+		t.Fatalf("the saved config does not hold the switch:\n%s", b.read())
+	}
+	if errWrite := os.WriteFile(b.configPath(), on, 0o600); errWrite != nil {
+		t.Fatalf("write config: %v", errWrite)
+	}
+	if b.load().DisableErrorLogs {
+		t.Fatal("the hand edit did not turn error logs on")
+	}
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("entrypoint succeeded on a config with error logs on:\n%s", out)
+	}
+	if !strings.Contains(out, "error logs") {
+		t.Fatalf("the refusal does not name the error logs:\n%s", out)
+	}
+}
+
+func TestNoFileOnTheVolumeKeepsAReplacedOrRemovedOutsideValue(t *testing.T) {
+	b := newBoot(t)
+	b.enroll("messages", testOutsideKey1)
+	b.mustRun()
+	// The hub has started (its secret is hashed), so later boots keep a previous config.
+	b.hubSave(b.hubStart())
+
+	b.enroll("messages", testOutsideKey2)
+	b.mustRun()
+	if _, errStat := os.Stat(b.configPath() + ".prev"); errStat != nil {
+		t.Fatalf("no previous config kept beside the new one: %v", errStat)
+	}
+	if found := filesHolding(t, b.dataDir, testOutsideKey1); len(found) != 0 {
+		t.Fatalf("the replaced outside key is left on the volume: %v", found)
+	}
+
+	b.unenroll()
+	b.mustRun()
+	for _, value := range []string{testOutsideKey2, strings.TrimPrefix(testOutsideURL, "https://")} {
+		if found := filesHolding(t, b.dataDir, value); len(found) != 0 {
+			t.Fatalf("the removed outside group's %q is left on the volume: %v", value, found)
+		}
+	}
+}
+
+func TestLaterBootNeverStartsOnAStaleOutsideGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// unowned: the saved group is one boot cannot prove it wrote, so it
+		// must neither remove it nor start on it.
+		unowned bool
+		change  func(b *boot)
+	}{
+		{name: "the enrollment removed and the prefix changed", unowned: true, change: func(b *boot) {
+			b.unenroll()
+			b.env["CENTRAL_HUB_OUTSIDE_PREFIX"] = "partner"
+		}},
+		{name: "the enrollment readable by others", change: func(b *boot) {
+			if errChmod := os.Chmod(filepath.Join(b.dataDir, "outside.json"), 0o644); errChmod != nil {
+				b.t.Fatalf("chmod: %v", errChmod)
+			}
+		}},
+		{name: "the model list unset", change: func(b *boot) {
+			delete(b.env, "CENTRAL_HUB_OUTSIDE_MODELS")
+		}},
+		{name: "a group without the outside prefix", unowned: true, change: func(b *boot) {
+			cfg := b.hubStart()
+			cfg.CodexKey[0].Prefix = "partner"
+			b.hubSave(cfg)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll("responses", testOutsideKey1)
+			b.mustRun()
+			b.hubSave(b.hubStart())
+			tc.change(b)
+			before := b.read()
+			out, errRun := b.run()
+			if tc.unowned {
+				if errRun == nil {
+					t.Fatalf("boot started a hub on a group it cannot prove it wrote:\n%s", out)
+				}
+				if after := b.read(); !bytes.Equal(before, after) {
+					t.Fatalf("boot changed a config whose group it cannot prove it wrote:\n%s", after)
+				}
+				return
+			}
+			if errRun != nil {
+				t.Fatalf("boot refused to start where it can remove the group it wrote: %v\n%s", errRun, out)
+			}
+			if n := len(b.load().CodexKey); n != 0 || bytes.Contains(b.read(), []byte(testOutsideKey1)) {
+				t.Fatalf("the hub would start on the previous outside group (%d codex entries):\n%s", n, out)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("the log does not say the outside group was not applied:\n%s", out)
+			}
+		})
+	}
+}
+
+// The one line boot prints when it refuses capped keys a ledger it cannot trust.
+const ledgerRefusal = "a client key carries a monthly cap and the usage ledger (config.yaml.client-key-usage) " +
+	"is missing, unreadable or of an unknown version"
+
+func (b *boot) ledgerPath() string { return b.configPath() + ".client-key-usage" }
+
+// capKey adds a box key with a one-token monthly cap through the hub's own
+// save, as admin.sh key-issue does through management.
+func (b *boot) capKey() {
+	b.t.Helper()
+	cfg := b.hubStart()
+	key := strings.Repeat("ab", 24)
+	cfg.APIKeys = append(cfg.APIKeys, key)
+	cfg.APIKeyPolicies = map[string]config.APIKeyPolicy{key: {Label: "box-one", AllowedGroups: []string{"claude-oauth"},
+		MonthlyCaps: map[string]config.MonthlyCap{"claude-oauth": {Tokens: 1}}}}
+	b.hubSave(cfg)
+}
+
+// hubSetsLedgerAside starts and stops the hub's own meter on a copy of the
+// ledger at path and reports whether the meter could not read it (it moves an
+// unreadable ledger aside and counts from zero).
+func hubSetsLedgerAside(t *testing.T, path string) bool {
+	t.Helper()
+	dir := t.TempDir()
+	copyPath := filepath.Join(dir, "config.yaml.client-key-usage")
+	if info, errStat := os.Stat(path); errStat == nil && info.IsDir() {
+		if errMkdir := os.Mkdir(copyPath, 0o700); errMkdir != nil {
+			t.Fatalf("mkdir: %v", errMkdir)
+		}
+	} else if data, errRead := os.ReadFile(path); errRead == nil {
+		if errWrite := os.WriteFile(copyPath, data, 0o600); errWrite != nil {
+			t.Fatalf("copy ledger: %v", errWrite)
+		}
+	}
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.StartClientKeyMeter(context.Background(), copyPath)
+	manager.StopClientKeyMeter()
+	aside, errGlob := filepath.Glob(copyPath + ".unreadable-*")
+	if errGlob != nil {
+		t.Fatalf("glob: %v", errGlob)
+	}
+	return len(aside) > 0
+}
+
+func TestCappedKeysNeverStartOnALedgerTheHubCannotRead(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"missing": os.Remove,
+		"not JSON": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[`), 0o600)
+		},
+		"an unknown version": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":2,"rows":[]}`), 0o600)
+		},
+		"a row the hub cannot decode": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","requests":"many"}]}`), 0o600)
+		},
+		"not a file": func(path string) error {
+			if errRemove := os.Remove(path); errRemove != nil {
+				return errRemove
+			}
+			return os.Mkdir(path, 0o700)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.mustRun()
+			b.capKey()
+			ledger := `{"version":1,"rows":[{"key":"k","label":"box-one","group":"claude-oauth","model":"m",` +
+				`"day":"2026-12-20","requests":1,"input_tokens":1}]}`
+			if errWrite := os.WriteFile(b.ledgerPath(), []byte(ledger), 0o600); errWrite != nil {
+				t.Fatalf("write ledger: %v", errWrite)
+			}
+			if hubSetsLedgerAside(t, b.ledgerPath()) {
+				t.Fatal("control: the hub's meter could not read the good ledger")
+			}
+			b.mustRun()
+			if errDamage := damage(b.ledgerPath()); errDamage != nil {
+				t.Fatalf("damage the ledger: %v", errDamage)
+			}
+			if name != "missing" && !hubSetsLedgerAside(t, b.ledgerPath()) {
+				t.Fatal("control: the hub's meter reads this ledger (the fixture is not damaged for the hub)")
+			}
+			out, errRun := b.run()
+			if errRun == nil {
+				t.Fatalf("boot started a hub whose capped key has a ledger it cannot read (%s): the cap would reopen\n%s",
+					name, out)
+			}
+			if !strings.Contains(out, ledgerRefusal) || strings.Count(out, "\n") != 1 {
+				t.Fatalf("the refusal is not the one fixed line:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestACappedKeyNeverUsedStartsOnTheLedgerBootStarted(t *testing.T) {
+	b := newBoot(t)
+	b.mustRun()
+	// No key carries a cap yet: the first boot starts an empty ledger, which
+	// the hub's own meter reads.
+	if _, errStat := os.Stat(b.ledgerPath()); errStat != nil {
+		t.Fatalf("first boot started no usage ledger: %v", errStat)
+	}
+	if info, _ := os.Stat(b.ledgerPath()); info.Mode().Perm() != 0o600 {
+		t.Fatalf("ledger mode = %o, want 600", info.Mode().Perm())
+	}
+	if hubSetsLedgerAside(t, b.ledgerPath()) {
+		t.Fatal("the hub's meter cannot read the ledger boot started")
+	}
+	// A key issued with a cap and never used: the hub has saved nothing yet,
+	// and the next boot still starts.
+	b.capKey()
+	b.mustRun()
 }

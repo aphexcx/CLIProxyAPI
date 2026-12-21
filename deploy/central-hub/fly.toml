@@ -7,16 +7,27 @@ primary_region = "CENTRAL_HUB_REGION"
 [build]
   dockerfile = "Dockerfile"
 
+# Settings, not secrets (README.md, "Secrets and settings"). Each value here is
+# a placeholder or passes nothing: the real ones come from the operator's
+# private run sheet, on the command line (`fly deploy --env NAME=VALUE`).
+[env]
+  # The routes and models the door passes. {} passes nothing.
+  CENTRAL_HUB_DOOR_ROUTES = "{}"
+  # This hub's public origin: the enrollment link and its Origin check.
+  CENTRAL_HUB_PUBLIC_URL = "https://CENTRAL_HUB_APP.fly.dev"
+
 # One volume, mounted where the entrypoint keeps the config, the seats
-# (auths/), the error logs (logs/) and later the usage meter.
+# (auths/), the usage ledger and the enrollment. No error logs: the config
+# turns them off.
 [mounts]
   source = "central_hub_data"
   destination = "/data"
 
-# The model port is the only service. Management shares the port but answers
-# loopback callers only; Fly's proxy never arrives as loopback.
+# The door is the only service: it passes the routes and models named above to
+# the hub on 127.0.0.1:8317, and nothing else (no management path, no sign-in
+# callback). The hub's own port is not a service.
 [http_service]
-  internal_port = 8317
+  internal_port = 8080
   force_https = true
   # Never stop or suspend: the seats' usage poller runs all the time, and a
   # box's first request must not wait for a wake.

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect an endpoint</title>
+<style nonce="@@NONCE@@">body{font:16px/1.5 system-ui,sans-serif;max-width:36em;margin:2em auto;padding:0 16px}input,select{width:100%;box-sizing:border-box;font:inherit;padding:.3em}button{font:inherit;padding:.4em 1em}</style>
+<h1>Connect an endpoint</h1>
+<p>Enter the API base address, including its version prefix if it has one, and leave off the operation name. Your browser encrypts what you enter so that only this service can read it. Saving closes this link.</p>
+<form autocomplete="off" hidden>
+<p><label>API base URL <input type="url" id="base" required maxlength="1024" autocomplete="off" spellcheck="false"></label></p>
+<p><label>API key <input id="key" type="password" required maxlength="4096" autocomplete="new-password"></label></p>
+<p><label>API format <select id="shape">
+<option value="responses">OpenAI Responses</option>
+<option value="chat">OpenAI Chat Completions</option>
+<option value="messages">Anthropic Messages (base before /v1/messages)</option>
+</select></label></p>
+<button>Save once</button></form>
+<p id="status" role="status"></p>
+<script nonce="@@NONCE@@">
+const proof=location.hash.slice(1), form=document.querySelector('form'), statusLine=document.querySelector('#status');
+history.replaceState(null,'','/enter');
+if (/^[\w-]{43}$/.test(proof)) form.hidden=false;
+else statusLine.textContent='Open the complete invitation link.';
+const b64=a=>btoa(String.fromCharCode(...new Uint8Array(a)));
+// What a refusal says. Nothing was saved; the link stays open until it expires.
+const refused={
+  address:'Not saved: the address must be https on the standard port, with no query, and reach a public server. Check it and save again.',
+  key:'Not saved: the key must be 8 to 4096 characters with no spaces. Check it and save again.',
+  format:'Not saved: the details could not be read. Check them and save again.',
+  'not-ready':'Not saved: the service is not ready for this format yet. Nothing more is needed from you now; you will get a new link.',
+  busy:'Not saved: the service is busy. Wait a minute and save again.'
+};
+const done=text=>{form.reset(); form.remove(); statusLine.textContent=text;};
+form.onsubmit=async e=>{
+  e.preventDefault();
+  form.querySelector('button').disabled=true;
+  try {
+    const plain=new TextEncoder().encode(JSON.stringify(Object.fromEntries(['base','key','shape'].map(k=>[k,document.getElementById(k).value]))));
+    const pub=await crypto.subtle.importKey('spki',Uint8Array.from(atob('@@PUB@@'),s=>s.charCodeAt(0)),{name:'RSA-OAEP',hash:'SHA-256'},false,['wrapKey']);
+    const aes=await crypto.subtle.generateKey({name:'AES-GCM',length:256},true,['encrypt']);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const payload=await crypto.subtle.encrypt({name:'AES-GCM',iv},aes,plain);
+    const wrapped=await crypto.subtle.wrapKey('raw',aes,pub,'RSA-OAEP');
+    plain.fill(0);
+    const result=await fetch('/enter',{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+proof},body:JSON.stringify({wrapped:b64(wrapped),iv:b64(iv),payload:b64(payload)})});
+    if (result.status===410) return done('This link is no longer valid.');
+    const answer=await result.json();
+    const check=/^[0-9a-f]{4}-[0-9a-f]{4}$/.test(answer.check||'')?' Your check is '+answer.check+': read it to the person who sent you this link.':'';
+    if (result.ok && answer.saved) return done((answer.live?'Saved. This link has expired.':'Saved. This link has expired. The service is still taking it up; nothing more is needed from you.')+check);
+    statusLine.textContent=refused[answer.field]||refused.format;
+  } catch {
+    statusLine.textContent='Could not confirm the save. Reload this page from the original link and try again.';
+  }
+  form.querySelector('button').disabled=false;
+};
+</script></html>

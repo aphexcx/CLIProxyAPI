@@ -5,9 +5,9 @@
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 FROM ${DEBIAN_IMAGE} AS release
-ARG CLIPROXYAPI_COMMIT=e6a5b5d9
-ARG CLIPROXYAPI_SHA256_amd64=2f77bd3a3d6284fca4e6ddc640bab06eb4a6a6fb232c3fd3a6501be643373920
-ARG CLIPROXYAPI_SHA256_arm64=2a787328e81b46c2d1e4821f5c6b6ef2f607a121441ff20aef5355e44b27d126
+ARG CLIPROXYAPI_COMMIT=7b17c7d5
+ARG CLIPROXYAPI_SHA256_amd64=f86e8874d6107ab13f6fd88c032a5e74058aed4f58eca004b036c356827f6483
+ARG CLIPROXYAPI_SHA256_arm64=575f4e21ae06b06a3d7a0a37e9242ca576e7c1c995d9bfd34c36cadade5b1ce7
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -27,15 +27,23 @@ RUN set -eu; \
 
 FROM ${DEBIAN_IMAGE}
 # python3-yaml parses every config the entrypoint writes before it is used;
-# curl is the admin road inside the machine (README.md).
+# python3-aiohttp runs the door and python3-cryptography opens its sealed
+# enrollment; curl is the admin road inside the machine (README.md).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml python3-aiohttp \
+      python3-cryptography tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home-dir /data --shell /usr/sbin/nologin hub
 COPY --from=release /usr/local/bin/cli-proxy-api /usr/local/bin/cli-proxy-api
-COPY entrypoint.sh admin.sh hubconfig.py config.template.yaml outside-group.template.yaml /opt/central-hub/
+COPY entrypoint.sh admin.sh hubconfig.py hubadmin.py door.py supervise.py enter.html config.template.yaml \
+     outside-group.template.yaml outside-group.responses.template.yaml outside-group.chat.template.yaml \
+     /opt/central-hub/
 RUN chmod 0755 /opt/central-hub/entrypoint.sh /opt/central-hub/admin.sh \
- && chmod 0644 /opt/central-hub/hubconfig.py /opt/central-hub/config.template.yaml /opt/central-hub/outside-group.template.yaml
+ && cd /opt/central-hub \
+ && chmod 0644 hubconfig.py hubadmin.py door.py supervise.py enter.html config.template.yaml \
+      outside-group.template.yaml outside-group.responses.template.yaml outside-group.chat.template.yaml \
+ && python3 -I -c 'import aiohttp, cryptography, yaml'
 ENV CENTRAL_HUB_USER=hub
-EXPOSE 8317
+# The door is the one public port; the hub listens on 127.0.0.1:8317 only.
+EXPOSE 8080
 ENTRYPOINT ["/opt/central-hub/entrypoint.sh"]

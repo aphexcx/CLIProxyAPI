@@ -1,13 +1,15 @@
 #!/bin/sh
 # The central hub's entrypoint (see README.md): prepare the config on the
-# volume with hubconfig.py, then run the hub on it as an unprivileged user.
+# volume with hubconfig.py, then run the hub on loopback and the door in
+# front of it (supervise.py), as an unprivileged user.
 #
-# Environment:
+# Environment (README.md, "Secrets and settings"):
 #   CENTRAL_HUB_MANAGEMENT_SECRET  the management secret (Fly secret; first boot)
-#   CENTRAL_HUB_OUTSIDE_BASE_URL   the outside group's endpoint (Fly secret)
-#   CENTRAL_HUB_OUTSIDE_API_KEY    the outside group's key (Fly secret)
 #   CENTRAL_HUB_OUTSIDE_PREFIX     the outside group's model prefix (default "outside")
 #   CENTRAL_HUB_OUTSIDE_PRIORITY   the outside group's priority (default 1)
+#   CENTRAL_HUB_OUTSIDE_MODELS     the outside models (Responses and Chat formats)
+#   CENTRAL_HUB_DOOR_ROUTES        the routes and models the door passes (JSON)
+#   CENTRAL_HUB_PUBLIC_URL         this hub's public origin (the enrollment link)
 #   CENTRAL_HUB_DATA_DIR           the volume (default /data)
 #   CENTRAL_HUB_TEMPLATE_DIR       this folder's files (default /opt/central-hub)
 #   CENTRAL_HUB_USER               the user the hub runs as when started as root
@@ -34,8 +36,9 @@ if [ "${CENTRAL_HUB_PREPARE_ONLY:-}" = 1 ]; then
   exit 0
 fi
 
-# The hub reads everything it needs from the config; it gets no secret.
-unset CENTRAL_HUB_MANAGEMENT_SECRET CENTRAL_HUB_OUTSIDE_BASE_URL CENTRAL_HUB_OUTSIDE_API_KEY
-# The hub keeps its error logs on the volume (auths/logs when ./logs is absent).
+# The hub reads everything it needs from the config and gets no secret; the
+# door keeps the management secret (supervise.py).
+export CENTRAL_HUB_DATA_DIR="$data_dir" CENTRAL_HUB_TEMPLATE_DIR="$template_dir" CENTRAL_HUB_BIN="$hub" \
+  CENTRAL_HUB_PYTHON="$python"
 cd "$data_dir"
-exec "$hub" -config "$data_dir/config.yaml"
+exec "$python" -I "$template_dir/supervise.py"

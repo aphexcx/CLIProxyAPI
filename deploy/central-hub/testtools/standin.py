@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""A stand-in Claude Messages upstream for the central hub's proofs.
+"""A stand-in upstream for the central hub's proofs, in each API format.
 
 It answers POST /v1/messages (streaming or not) and /v1/messages/count_tokens
-on loopback, and fails on command. It never calls anything; it holds no real
-key and accepts any. Each answer names the stand-in (--name), so a proof can
-tell which upstream served a request.
+(Anthropic Messages), /v1/responses (OpenAI Responses) and
+/v1/chat/completions (OpenAI Chat Completions) on loopback, over TLS when
+given a certificate, and fails on command. It never calls anything; it holds
+no real key and accepts any. Each answer names the stand-in (--name), so a
+proof can tell which upstream served a request, and every answer reports its
+usage, so the hub's meter counts it.
 
 Control (loopback, no key):
   GET  /_control            the current mode and request counts
@@ -18,6 +21,8 @@ Modes:
   stall     send the stream's first chunk, then nothing until the client goes away
   status    answer fail_status (500, 502, 503 or 504) to every request
   close     read the request, then close the connection without a response
+  offspec   stream the start and one delta, then an error event whose data has no "type"
+            (cp-tbnf F2(a)), then the format's own terminal event as if all went well
 fail_next N makes the next N message requests answer fail_status, then the mode applies.
 
 Every request is logged as one JSON line to --log (no bodies, no keys): the
@@ -29,6 +34,7 @@ import argparse
 import json
 import select
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -132,7 +138,10 @@ class Handler(BaseHTTPRequestHandler):
             self.record(path="count_tokens", model=model, action="ok")
             self.send_json(200, {"input_tokens": 12})
             return
-        if not self.path.startswith("/v1/messages"):
+        shape = "responses" if self.path.startswith("/v1/responses") else \
+            "chat" if self.path.startswith("/v1/chat/completions") else \
+            "messages" if self.path.startswith("/v1/messages") else None
+        if shape is None:
             self.send_json(404, {"error": "not found"})
             return
         stream = bool(body.get("stream"))
@@ -145,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 mode = "status"
             refused = any(m and m in model for m in STATE["refuse_models"])
         info = {
-            "path": "messages",
+            "path": shape,
             "model": model,
             "stream": stream,
             "ua": self.headers.get("User-Agent", ""),
@@ -175,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
             self.record(action="hang_released", released=gone, **info)
             return
         text = "standin %s served %s" % (self.server.name, model)
+        if shape != "messages":
+            self.openai(shape, stream, mode, model, text, info)
+            return
         if not stream:
             self.record(action="ok", **info)
             self.send_json(200, {
@@ -208,6 +220,11 @@ class Handler(BaseHTTPRequestHandler):
             gone = self.hold_until_gone()
             self.record(action="stall_released", released=gone, **info)
             return
+        if mode == "offspec":
+            self.offspec_error()
+            self.event("message_stop", {"type": "message_stop"})
+            self.record(action="offspec", **info)
+            return
         self.event("content_block_delta", {"type": "content_block_delta", "index": 0,
                                            "delta": {"type": "text_delta", "text": "served %s" % model}})
         self.event("content_block_stop", {"type": "content_block_stop", "index": 0})
@@ -221,18 +238,100 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(payload))).encode())
         self.wfile.flush()
 
+    def data(self, payload):
+        self.wfile.write(("data: %s\n\n" % (payload if isinstance(payload, str) else json.dumps(payload))).encode())
+        self.wfile.flush()
+
+    def offspec_error(self):
+        """An error event whose data does not say it is an error (no "type")."""
+        self.wfile.write(b'event: error\ndata: {"error":{"message":"standin off-spec error text"}}\n\n')
+        self.wfile.flush()
+
+    def openai(self, shape, stream, mode, model, text, info):
+        """A Responses or Chat Completions answer, streamed or whole, with its usage."""
+        usage = {"input_tokens": 12, "output_tokens": 6, "total_tokens": 18}
+        if shape == "chat":
+            usage = {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}
+        if not stream:
+            self.record(action="ok", **info)
+            if shape == "chat":
+                self.send_json(200, {"id": "chatcmpl-standin", "object": "chat.completion", "model": model,
+                                     "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                                  "finish_reason": "stop"}], "usage": usage})
+            else:
+                self.send_json(200, {"id": "resp_standin", "object": "response", "model": model,
+                                     "status": "completed", "usage": usage, "output": [
+                                         {"type": "message", "id": "msg_standin", "role": "assistant", "status":
+                                          "completed", "content": [{"type": "output_text", "text": text}]}]})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if shape == "chat":
+            chunk = lambda delta, finish=None: {"id": "chatcmpl-standin", "object": "chat.completion.chunk",  # noqa: E731
+                                                "model": model, "choices": [{"index": 0, "delta": delta,
+                                                                             "finish_reason": finish}]}
+            self.data(chunk({"role": "assistant", "content": "standin %s " % self.server.name}))
+            if mode == "stall":
+                self.record(action="stall", **info)
+                self.record(action="stall_released", released=self.hold_until_gone(), **info)
+                return
+            if mode == "offspec":
+                self.offspec_error()
+                self.data("[DONE]")
+                self.record(action="offspec", **info)
+                return
+            self.data(chunk({"content": "served %s" % model}))
+            self.data(dict(chunk({}, "stop"), usage=usage))
+            self.data("[DONE]")
+            self.record(action="ok", **info)
+            return
+        response = {"id": "resp_standin", "object": "response", "model": model, "status": "in_progress",
+                    "output": []}
+        self.event("response.created", {"type": "response.created", "sequence_number": 0, "response": response})
+        self.event("response.output_text.delta", {"type": "response.output_text.delta", "sequence_number": 1,
+                                                  "item_id": "msg_standin", "output_index": 0, "content_index": 0,
+                                                  "delta": "standin %s " % self.server.name})
+        if mode == "stall":
+            self.record(action="stall", **info)
+            self.record(action="stall_released", released=self.hold_until_gone(), **info)
+            return
+        done = dict(response, status="completed", usage=usage, output=[
+            {"type": "message", "id": "msg_standin", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": text, "annotations": []}]}])
+        if mode == "offspec":
+            self.offspec_error()
+            self.event("response.completed", {"type": "response.completed", "sequence_number": 3, "response": done})
+            self.record(action="offspec", **info)
+            return
+        self.event("response.output_text.delta", {"type": "response.output_text.delta", "sequence_number": 2,
+                                                  "item_id": "msg_standin", "output_index": 0, "content_index": 0,
+                                                  "delta": "served %s" % model})
+        self.event("response.completed", {"type": "response.completed", "sequence_number": 3, "response": done})
+        self.record(action="ok", **info)
+
 
 def main(argv):
-    parser = argparse.ArgumentParser(description="stand-in Claude Messages upstream")
+    parser = argparse.ArgumentParser(description="stand-in upstream (Messages, Responses, Chat Completions)")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--log", required=True)
+    parser.add_argument("--tls-cert", help="serve TLS with this certificate chain (PEM)")
+    parser.add_argument("--tls-key", help="the certificate's private key (PEM)")
     args = parser.parse_args(argv)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True
     server.name = args.name
     server.log_path = args.log
-    print("standin %s listening on 127.0.0.1:%d" % (args.name, args.port), flush=True)
+    if args.tls_cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.tls_cert, args.tls_key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print("standin %s listening on 127.0.0.1:%d%s" % (args.name, args.port, " (TLS)" if args.tls_cert else ""),
+          flush=True)
     server.serve_forever()
 
 
