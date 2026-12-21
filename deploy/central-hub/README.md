@@ -358,8 +358,9 @@ printed, and never logged.
    only); the proof leaves the address bar at once. The page
    is served with a strict content security policy, no referrer and no cache.
 3. The door opens the values and checks them: an `https` address on port 443
-   with no user, query or fragment, whose name resolves to public addresses
-   only and is not a refused domain; a key of 8 to 4096 printable characters;
+   with no user, query or fragment, whose name resolves to global unicast
+   addresses only (the egress guard's rule, by the same function) and is not a
+   refused domain; a key of 8 to 4096 printable characters;
    one of the three formats; and that the group renders for this hub's
    settings. Then, under the admin lock, it checks the invitation again (and
    that no box key allows an outside group: else nothing is saved, the page
@@ -440,10 +441,13 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v8/management/obs
 - A `key-issue` whose change the hub did not answer leaves no record and
   prints no key: the hub may have saved it, so `key-status LABEL` tells
   (`active`: run `key-revoke LABEL`).
-- Every change takes `/data/admin.lock`, **waiting at most five seconds** for
-  another change or an enrollment, then refuses plainly (`busy ...; nothing
-  changed; retry`, exit 75). No stream holds the lock: the hub takes key
-  changes without a restart.
+- Every change of the named commands above and below (keys, the enrollment,
+  the outside group) takes `/data/admin.lock`, **waiting at most five
+  seconds** for another change or an enrollment, then refuses plainly (`busy
+  ...; nothing changed; retry`, exit 75). The generic `post`, `put`, `patch`
+  and `delete` take no lock and no ETag: they are management's own writes, as
+  they come. No stream holds the lock: the hub takes key changes without a
+  restart.
 - `invite`, `outside-status`, `outside-apply` and `outside-remove` are the
   enrollment's (above). `outside-apply` reads the enrollment under the lock;
   when another group stands in the hub, it takes that one out first and waits
@@ -527,9 +531,14 @@ the outside endpoint's spend is its holder's. The door does not filter a
 refusal's own text inside an otherwise well-formed Messages stream (a
 `message_delta` stop explanation, cp-tbnf F2(b)).
 
-The hub's own Responses executor reads an event's error name even when it
-comes after a terminal's data in the same event (an SSE event's fields take
-effect when it ends), so such an event is an error, never a clean end. That
-fix is in the fork's source (`internal/runtime/executor`); this hub runs it
-once the `Dockerfile` pins a release that carries it. Until then the pinned
-release ends such a stream on its terminal before the door can see the name.
+The hub's own Codex executor reads each upstream event whole (an SSE event's
+fields take effect when it ends): an error name anywhere in an event, before
+or after its data, with no data, or on a non-terminal, makes it an error, and
+a terminal's whole event (an empty data line in it included) is read before
+anything commits it, so such an event is one failure, never a clean end or a
+use counted as a success. The stream (with and without bootstrap buffering),
+the non-stream call and its compaction path, and both image readers read the
+same way. That fix is in the fork's source (`internal/runtime/executor`); this
+hub runs it once the `Dockerfile` pins a release that carries it (the
+`Dockerfile` here is unchanged). Until then the pinned release ends such a
+stream on its terminal before the door can see the name.

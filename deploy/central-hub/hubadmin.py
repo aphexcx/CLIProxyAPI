@@ -3,10 +3,12 @@
 
 Run it INSIDE the machine, through admin.sh, as the hub's user: it calls
 management on 127.0.0.1 with CENTRAL_HUB_MANAGEMENT_SECRET from the machine's
-own environment, from its own memory (never on a command line). Every change
-is one management write guarded by the config's ETag (If-Match), made under
-one lock (<data dir>/admin.lock) that a command waits for at most five seconds
-before it refuses plainly and changes nothing.
+own environment, from its own memory (never on a command line). Every change a
+named command makes (keys, the enrollment, the outside group) is made under one
+lock (<data dir>/admin.lock) that a command waits for at most five seconds
+before it refuses plainly and changes nothing; its access writes are guarded by
+the config's ETag (If-Match). The generic post, put, patch and delete take no
+lock and no ETag.
 
 Commands:
   key-issue LABEL TOKENS GROUP...  issue a box key with its label, a monthly token cap of TOKENS
