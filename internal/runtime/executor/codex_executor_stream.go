@@ -260,14 +260,25 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if buffering {
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			eventName.Observe(line)
+			// The budget's signal is no line of the stream: the event being read keeps its name.
 			if budgetExhausted {
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
 				initialChunks = nil
 				streamStarted = true
 				break
 			}
+			if eventName.Observe(line) {
+				// An event named an error has ended, with no data the executor read as a failure (none at all,
+				// or a non-terminal): it is an error.
+				closeBootstrapBody()
+				streamErr := newCodexErrorEventNameStreamError()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				reporter.PublishFailure(ctx, streamErr)
+				bootstrapTerminalErr = streamErr
+				break
+			}
 			var translatedLine []byte
+			var terminalErr error
 			isHandshake := false
 			terminalSuccess := false
 
@@ -347,6 +358,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				case "response.output_item.done":
 					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
 				case "response.completed", "response.incomplete", "response.done":
+					// The terminal's whole event is read before anything commits it: success, usage, image tool
+					// usage or the reasoning replay cache. The stream ends with this event either way.
+					scanner.SetBudgetChecker(nil)
+					if terminalErr = codexTerminalEventTailErr(scanner, &eventName); terminalErr != nil {
+						break
+					}
 					terminalSuccess = true
 					immediateIncomplete = eventType == "response.incomplete"
 					data = normalizeCodexWebsocketCompletion(data)
@@ -373,13 +390,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				isHandshake = true
 			}
 
-			if terminalSuccess && helps.ReadCodexTerminalEventTail(scanner, &eventName) {
-				// The terminal's own event was named an error: it is never delivered.
+			if terminalErr != nil {
+				// The terminal's own event was named an error, or the stream broke inside it: it is never delivered.
 				closeBootstrapBody()
-				streamErr := newCodexErrorEventNameStreamError()
-				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-				reporter.PublishFailure(ctx, streamErr)
-				bootstrapTerminalErr = streamErr
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				helps.RecordAPIResponseError(ctx, e.cfg, terminalErr)
+				reporter.PublishFailure(ctx, terminalErr)
+				bootstrapTerminalErr = terminalErr
 				break
 			}
 
@@ -450,8 +469,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}
 	}
 
+	// An error and the incomplete marker are never both sent: the channel holds one more chunk, not two.
+	incompleteMarker := bootstrapTerminalErr == nil && immediateIncomplete && len(initialChunks) == 0
 	chanCapacity := len(bufferedChunks) + len(initialChunks)
-	if bootstrapTerminalErr != nil || (immediateIncomplete && len(initialChunks) == 0) {
+	if bootstrapTerminalErr != nil || incompleteMarker {
 		chanCapacity++
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, chanCapacity)
@@ -461,7 +482,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	for _, chunk := range initialChunks {
 		out <- cliproxyexecutor.StreamChunk{Payload: chunk, Incomplete: immediateIncomplete}
 	}
-	if immediateIncomplete && len(initialChunks) == 0 {
+	if incompleteMarker {
 		out <- cliproxyexecutor.StreamChunk{Incomplete: true}
 	}
 	if bootstrapTerminalErr != nil {
@@ -497,8 +518,20 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}()
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			eventName.Observe(line)
+			if eventName.Observe(line) {
+				// An event named an error has ended, with no data the executor read as a failure (none at all,
+				// or a non-terminal already passed on): the stream ends as an error.
+				streamErr := newCodexErrorEventNameStreamError()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				reporter.PublishFailure(ctx, streamErr)
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
 			var translatedLine []byte
+			var terminalErr error
 			terminalSuccess := false
 			isIncompleteEvent := false
 
@@ -557,6 +590,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				case "response.output_item.done":
 					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
 				case "response.completed", "response.incomplete", "response.done":
+					// The terminal's whole event is read before anything commits it.
+					if terminalErr = codexTerminalEventTailErr(scanner, &eventName); terminalErr != nil {
+						break
+					}
 					terminalSuccess = true
 					isIncompleteEvent = eventType == "response.incomplete"
 					data = normalizeCodexWebsocketCompletion(data)
@@ -577,13 +614,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			} else {
 				translatedLine = bytes.Clone(line)
 			}
-			if terminalSuccess && helps.ReadCodexTerminalEventTail(scanner, &eventName) {
-				// The terminal's own event was named an error: it is never delivered.
-				streamErr := newCodexErrorEventNameStreamError()
-				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-				reporter.PublishFailure(ctx, streamErr)
+			if terminalErr != nil {
+				// The terminal's own event was named an error, or the stream broke inside it: it is never delivered.
+				if ctx.Err() != nil {
+					return
+				}
+				helps.RecordAPIResponseError(ctx, e.cfg, terminalErr)
+				reporter.PublishFailure(ctx, terminalErr)
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+				case out <- cliproxyexecutor.StreamChunk{Err: terminalErr}:
 				case <-ctx.Done():
 				}
 				return

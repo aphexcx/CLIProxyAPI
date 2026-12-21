@@ -24,6 +24,16 @@ func newCodexErrorEventNameStreamError() statusErr {
 	return statusErr{code: http.StatusBadGateway, msg: codexErrorEventNameMessage, requestScoped: true}
 }
 
+// codexTerminalEventTailErr reads the rest of a terminal's event (helps.ReadCodexTerminalEventTail) and returns
+// what keeps the terminal from being committed: the event was named an error, or the stream broke inside it.
+func codexTerminalEventTailErr(scanner helps.CodexLineScanner, name *helps.CodexSSEEventName) error {
+	named, errScan := helps.ReadCodexTerminalEventTail(scanner, name)
+	if named {
+		return newCodexErrorEventNameStreamError()
+	}
+	return errScan
+}
+
 type codexIncompleteStreamError struct {
 	statusErr
 }
