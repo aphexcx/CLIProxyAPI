@@ -1840,6 +1840,16 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(legacy, self.hub.access["api-keys"])
         code, out, _ = await self.admin("key-status", "box-three")
         self.assertEqual((code, out.split()[0]), (3, "unavailable"))
+        # The key issued as box-four now carries another label: revoking box-four would take box-five's key.
+        four = await self.issue("box-four")
+        self.hub.access["api-key-policies"][four]["label"] = "box-five"
+        self.hub.change()
+        code, out, err = await self.admin("key-revoke", "box-four")
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("box-four", err)
+        self.assertNotIn(four, err + out)
+        self.assertIn(four, self.hub.access["api-keys"])
+        self.assertIn(four, self.hub.access["api-key-policies"])
 
     async def test_an_issue_the_hub_did_not_save_leaves_no_record(self):
         # F6: a key-issue whose change did not reach a 200 save leaves no issue record, so status never calls a key

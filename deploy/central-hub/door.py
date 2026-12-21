@@ -531,8 +531,8 @@ class Relay:
     def __init__(self, route, private):
         self.route, self.private = route, private
         self.names, self.data, self.size, self.done, self.finished = [], [], 0, False, False
-        # channel -> [the last self.keep characters of its joined text, open]
-        self.channels, self.kept, self.held, self.held_size = {}, 0, [], 0
+        # channel -> the last self.keep characters of its joined text: the open ones, and the ones that have ended.
+        self.open, self.ended, self.kept, self.held, self.held_size = {}, {}, 0, [], 0
         self.keep = max((len(s) for group in private for s in group), default=1) - 1
 
     def feed(self, line):
@@ -557,7 +557,8 @@ class Relay:
         block, obj = self.rebuild()
         if not block:
             return b""
-        if obj is not None:
+        if obj is not None and any(self.private):
+            # With no private string there is nothing a channel could join into: nothing to follow.
             self.watch(obj)
         self.held.append(block)
         self.held_size += len(block)
@@ -634,20 +635,20 @@ class Relay:
         """Join text to its channel; refuse when the pieces join into a private string."""
         if not text:
             return
-        channel = self.channels.get(key)
-        if channel is None:
-            channel = self.channels[key] = ["", True]
+        channels = self.ended if key in self.ended else self.open
+        if key not in channels:
+            channels[key] = ""
             self.kept += CHANNEL_COST
-        elif start and channel[0]:
+        elif start and channels[key]:
             # A second start of text already begun: one client joins what follows to the old text, another to the
             # new. No stream the formats document does this.
             raise Refused("event")
-        joined = channel[0] + text
+        joined = channels[key] + text
         if holds_private(joined, self.private):
             raise Refused("private")
         tail = joined[-self.keep:] if self.keep > 0 else ""
-        self.kept += len(tail) - len(channel[0])
-        channel[0] = tail
+        self.kept += len(tail) - len(channels[key])
+        channels[key] = tail
         if self.kept > MAX_LINE:
             raise Refused("shape")
 
@@ -655,16 +656,13 @@ class Relay:
         """The channels of scope have ended; they never hold anything back again. The last check of their text is
         the end event's own (a done event carries the joined text, and check reads it whole). Their text is still
         followed: a piece joined to it after its end that completes a private string is still refused."""
-        for (channel_scope, _), channel in self.channels.items():
-            if channel_scope[:len(scope)] == scope:
-                channel[1] = False
+        for key in [k for k in self.open if k[0][:len(scope)] == scope]:
+            self.ended[key] = self.open.pop(key)
 
     def pending(self):
         """True while an open channel's text ends with the start of a private string."""
         lowered, exact = self.private
-        for tail, open_ in self.channels.values():
-            if not open_:
-                continue
+        for tail in self.open.values():
             low = tail.lower()
             if any(begins(low, s) for s in lowered) or any(begins(tail, s) for s in exact):
                 return True

@@ -415,9 +415,10 @@ fly ssh console --app <app> -C '/opt/central-hub/admin.sh get /v8/management/obs
   (If-Match), and reads back that both are gone. The label's key is the one its
   policy names, or the one `key-issue` recorded for it in `box-keys.json` (a
   management write may have removed its policy while the key serves). When
-  more than one key answers to the label (two policies carry it, or its policy
-  names another key than the recorded one), nothing is revoked: the refusal
-  names the label and the count, and the operator settles it by hand. A
+  the label does not name one key alone (two policies carry it, its policy
+  names another key than the recorded one, or the recorded key's policy now
+  carries another label), nothing is revoked: the refusal names the label and
+  the count, and the operator settles it by hand. A
   policy whose key an older road deleted alone is removed the same way and
   never blocks another command. The door refuses the key at once (it reads the
   saved file); `revoked` is printed only once the running hub refuses it too

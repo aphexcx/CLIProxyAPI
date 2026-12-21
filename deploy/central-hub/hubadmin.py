@@ -100,12 +100,14 @@ class Unavailable(Exception):
 
 
 class Ambiguous(hubconfig.Refused):
-    """More than one key answers to a label: two policies carry it, or its policy names another key than the one
-    key-issue recorded for it. Nothing is revoked or certified; the message names the label and the count only."""
+    """A label does not name one key alone: two policies carry it, its policy names another key than the one
+    key-issue recorded for it, or the recorded key's policy now carries another label. Nothing is revoked or
+    certified; the message names the label and the count only."""
 
     def __init__(self, label, count):
-        super().__init__("%d keys answer to the label %s (its policies, or its policy and the key issued as it); "
-                         "nothing was revoked: settle it by hand (reveal, then one management write)" % (count, label))
+        super().__init__("%d keys or labels disagree over the label %s (two policies carry it, its policy names "
+                         "another key than the one issued as it, or that key now carries another label); nothing was "
+                         "revoked: settle it by hand (reveal, then one management write)" % (count, label))
 
 
 @contextlib.contextmanager
@@ -313,8 +315,9 @@ def refused_by_running_hub(management, key):
 
 def label_holder(keys, policies, label, entry):
     """The one key that answers to label, or None: the key its policy names, or the listed key key-issue recorded
-    for it. Ambiguous when more than one does (two policies carry the label, or its policy names another key than the
-    recorded one)."""
+    for it. Ambiguous when the label does not name one key alone (two policies carry it, its policy names another key
+    than the recorded one, or the recorded key's policy now carries another label: revoking it would take that
+    label's key)."""
     named = [k for k, p in policies.items() if p.get("label") == label]
     identities = {key_id(k) for k in named}
     if entry.get("key"):
@@ -324,7 +327,12 @@ def label_holder(keys, policies, label, entry):
     if named:
         return named[0]
     listed = [k for k in keys if k.strip() and key_id(k) == entry.get("key")]
-    return listed[0] if listed else None
+    if not listed:
+        return None
+    others = {p.get("label") for k, p in policies.items() if k.strip() == listed[0].strip()} - {label}
+    if others:
+        raise Ambiguous(label, 1 + len(others))
+    return listed[0]
 
 
 def confirm_revoked(data_dir, label, key):
