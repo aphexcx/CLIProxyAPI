@@ -6,6 +6,7 @@ package centralhub
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,13 +14,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"gopkg.in/yaml.v3"
 )
 
 const testManagementSecret = "test-management-secret"
@@ -472,17 +476,22 @@ func TestOutsideModelsTheHubCannotPublishAddNoGroup(t *testing.T) {
 }
 
 func TestEnrollmentMustBeAPrivateFile(t *testing.T) {
-	b := newBoot(t)
-	b.enroll("messages", testOutsideKey1)
-	if errChmod := os.Chmod(filepath.Join(b.dataDir, "outside.json"), 0o644); errChmod != nil {
-		t.Fatalf("chmod: %v", errChmod)
-	}
-	out := b.mustRun()
-	if n := len(b.load().ClaudeKey); n != 0 {
-		t.Fatalf("an enrollment readable by others was applied (%d entries)", n)
-	}
-	if !strings.Contains(out, "outside group not applied") {
-		t.Fatalf("the log does not say the outside group was not applied:\n%s", out)
+	// Exactly 0600: readable by others, read-only or executable is not the file the door writes.
+	for _, mode := range []os.FileMode{0o644, 0o400, 0o700} {
+		t.Run(mode.String(), func(t *testing.T) {
+			b := newBoot(t)
+			b.enroll("messages", testOutsideKey1)
+			if errChmod := os.Chmod(filepath.Join(b.dataDir, "outside.json"), mode); errChmod != nil {
+				t.Fatalf("chmod: %v", errChmod)
+			}
+			out := b.mustRun()
+			if n := len(b.load().ClaudeKey); n != 0 {
+				t.Fatalf("an enrollment of mode %v was applied (%d entries)", mode, n)
+			}
+			if !strings.Contains(out, "outside group not applied") {
+				t.Fatalf("the log does not say the outside group was not applied:\n%s", out)
+			}
+		})
 	}
 }
 
@@ -827,67 +836,24 @@ func TestBootRefusesAnotherConfigSourceInTheEnvironment(t *testing.T) {
 	}
 }
 
-// adminWithStubCurl runs admin.sh with a curl stand-in on PATH that answers
-// every GET with keysJSON and records every mutation instead of sending it.
-func adminWithStubCurl(t *testing.T, keysJSON, stdin string, args ...string) (out string, errRun error, mutations string) {
-	t.Helper()
-	for _, tool := range []string{"sh", "python3"} {
-		if _, errLook := exec.LookPath(tool); errLook != nil {
-			t.Skipf("admin.sh needs %s, as in the image: %v", tool, errLook)
+// TestAdminScriptNeverPutsTheSecretOnACommandLine: every admin command runs
+// in hubadmin.py, which sends the management secret from its own memory; a
+// curl argument would show it in the machine's process list. (key-delete's
+// refusals are in testtools/test_door.py, against a fake management API.)
+func TestAdminScriptNeverPutsTheSecretOnACommandLine(t *testing.T) {
+	script, errRead := os.ReadFile("admin.sh")
+	if errRead != nil {
+		t.Fatalf("read admin.sh: %v", errRead)
+	}
+	for _, line := range strings.Split(string(script), "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") {
+			continue
 		}
-	}
-	dir, errAbs := filepath.Abs(".")
-	if errAbs != nil {
-		t.Fatalf("abs: %v", errAbs)
-	}
-	stub := t.TempDir()
-	list := filepath.Join(stub, "keys.json")
-	record := filepath.Join(stub, "mutations")
-	if errWrite := os.WriteFile(list, []byte(keysJSON), 0o600); errWrite != nil {
-		t.Fatalf("write keys: %v", errWrite)
-	}
-	curl := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -X ]; then echo mutation >> \"$STUB_RECORD\"; exit 0; fi\ndone\ncat \"$STUB_LIST\"\n"
-	if errWrite := os.WriteFile(filepath.Join(stub, "curl"), []byte(curl), 0o700); errWrite != nil {
-		t.Fatalf("write curl stand-in: %v", errWrite)
-	}
-	cmd := exec.Command("sh", append([]string{filepath.Join(dir, "admin.sh")}, args...)...)
-	cmd.Env = []string{
-		"PATH=" + stub + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"CENTRAL_HUB_MANAGEMENT_SECRET=dummy-test-secret",
-		"STUB_LIST=" + list,
-		"STUB_RECORD=" + record,
-	}
-	cmd.Stdin = strings.NewReader(stdin)
-	combined, errRun := cmd.CombinedOutput()
-	recorded, errRead := os.ReadFile(record)
-	if errRead != nil && !os.IsNotExist(errRead) {
-		t.Fatalf("read mutations: %v", errRead)
-	}
-	return string(combined), errRun, string(recorded)
-}
-
-func TestAdminKeyDeleteRefusesWhenNoOtherKeyWouldRemain(t *testing.T) {
-	// The hub deletes every entry equal to the value (after trimming), and a
-	// list with no usable key left serves every caller.
-	for name, keys := range map[string]string{
-		"the same key twice":        `{"api-keys":["K","K"]}`,
-		"the key and its padding":   `{"api-keys":[" K ","K"]}`,
-		"the key and a blank entry": `{"api-keys":["K","  "]}`,
-		"the key alone":             `{"api-keys":["K"]}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			out, errRun, mutations := adminWithStubCurl(t, keys, "K\n", "key-delete")
-			if errRun == nil {
-				t.Fatalf("key-delete succeeded on %s:\n%s", keys, out)
-			}
-			if mutations != "" {
-				t.Fatalf("key-delete sent a DELETE on %s", keys)
-			}
-		})
-	}
-	out, errRun, mutations := adminWithStubCurl(t, `{"api-keys":["G","K","K"]}`, "K\n", "key-delete")
-	if errRun != nil || mutations != "mutation\n" {
-		t.Fatalf("key-delete with another key left: err %v, mutations %q\n%s", errRun, mutations, out)
+		if strings.Contains(code, "curl") || strings.Contains(code, "Authorization") ||
+			(strings.Contains(code, "CENTRAL_HUB_MANAGEMENT_SECRET") && !strings.HasPrefix(code, ": \"${CENTRAL_HUB_MANAGEMENT_SECRET:?")) {
+			t.Fatalf("admin.sh puts the management secret on a command line:\n%s", line)
+		}
 	}
 }
 
@@ -1100,6 +1066,28 @@ func TestCappedKeysNeverStartOnALedgerTheHubCannotRead(t *testing.T) {
 			}
 			return os.Mkdir(path, 0o700)
 		},
+		// The cases where Python's reading and Go's decoder part ways (G10): each one the hub's meter sets aside.
+		"a cost that overflows a float": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","requests":1,"cost_usd":1e309}]}`), 0o600)
+		},
+		"an integer cost beyond a float": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","cost_usd":1`+strings.Repeat("0", 400)+`}]}`), 0o600)
+		},
+		"a NaN": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","cost_usd":NaN}]}`), 0o600)
+		},
+		"a field in another case": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","Requests":"many"}]}`), 0o600)
+		},
+		"a field spelled with the Kelvin sign": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"\u212aey":5}]}`), 0o600)
+		},
+		"a field twice, its first value bad": func(path string) error {
+			return os.WriteFile(path, []byte(`{"version":1,"rows":[{"key":"k","requests":"many","requests":1}]}`), 0o600)
+		},
+		"the version twice, in two cases, its first value bad": func(path string) error {
+			return os.WriteFile(path, []byte(`{"Version":"one","version":1,"rows":[]}`), 0o600)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBoot(t)
@@ -1150,4 +1138,403 @@ func TestACappedKeyNeverUsedStartsOnTheLedgerBootStarted(t *testing.T) {
 	// and the next boot still starts.
 	b.capKey()
 	b.mustRun()
+}
+
+func TestBootStartsOnALedgerTheHubReads(t *testing.T) {
+	// The other side of the ledger check: what the hub's meter reads (field names in any case, a
+	// fractional cost, a null row), boot reads too, so a good ledger never stops a start.
+	b := newBoot(t)
+	b.mustRun()
+	b.capKey()
+	ledger := `{"VERSION":1,"rows":[null,{"KEY":"k","Label":"box-one","group":"claude-oauth","model":"m",` +
+		`"day":"2026-12-20","Requests":2,"input_tokens":3,"cost_usd":0.5,"cost_reports":null}]}`
+	if errWrite := os.WriteFile(b.ledgerPath(), []byte(ledger), 0o600); errWrite != nil {
+		t.Fatalf("write ledger: %v", errWrite)
+	}
+	if hubSetsLedgerAside(t, b.ledgerPath()) {
+		t.Fatal("control: the hub's meter cannot read this ledger")
+	}
+	b.mustRun()
+}
+
+// runWithin runs the entrypoint once and kills its whole process group if it
+// has not ended within limit: a boot that hangs is a failure, not a stuck test.
+func (b *boot) runWithin(limit time.Duration) (string, error, bool) {
+	b.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", filepath.Join(b.dir, "entrypoint.sh"))
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"CENTRAL_HUB_DATA_DIR=" + b.dataDir,
+		"CENTRAL_HUB_TEMPLATE_DIR=" + b.dir,
+		"CENTRAL_HUB_PYTHON=" + b.python,
+		"CENTRAL_HUB_PREPARE_ONLY=1",
+	}
+	for key, value := range b.env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	out, errRun := cmd.CombinedOutput()
+	return string(out), errRun, ctx.Err() != nil
+}
+
+func TestBootNeverHangsOnAFifo(t *testing.T) {
+	// G11: a FIFO with no writer in place of the ledger or the enrollment; a blocking open would wait forever.
+	t.Run("the ledger", func(t *testing.T) {
+		b := newBoot(t)
+		b.mustRun()
+		b.capKey()
+		if errRemove := os.Remove(b.ledgerPath()); errRemove != nil {
+			t.Fatalf("remove ledger: %v", errRemove)
+		}
+		if errFifo := syscall.Mkfifo(b.ledgerPath(), 0o600); errFifo != nil {
+			t.Fatalf("mkfifo: %v", errFifo)
+		}
+		out, errRun, hung := b.runWithin(20 * time.Second)
+		if hung {
+			t.Fatalf("boot hung on a FIFO in place of the ledger:\n%s", out)
+		}
+		if errRun == nil || !strings.Contains(out, ledgerRefusal) {
+			t.Fatalf("boot did not refuse a FIFO in place of the ledger: %v\n%s", errRun, out)
+		}
+	})
+	t.Run("the enrollment", func(t *testing.T) {
+		b := newBoot(t)
+		if errMkdir := os.MkdirAll(b.dataDir, 0o700); errMkdir != nil {
+			t.Fatalf("mkdir: %v", errMkdir)
+		}
+		if errFifo := syscall.Mkfifo(filepath.Join(b.dataDir, "outside.json"), 0o600); errFifo != nil {
+			t.Fatalf("mkfifo: %v", errFifo)
+		}
+		out, errRun, hung := b.runWithin(20 * time.Second)
+		if hung {
+			t.Fatalf("boot hung on a FIFO in place of the enrollment:\n%s", out)
+		}
+		if errRun != nil || !strings.Contains(out, "outside group not applied") {
+			t.Fatalf("boot did not start without the outside group: %v\n%s", errRun, out)
+		}
+	})
+}
+
+// prevBytes reads config.yaml.prev, nil when there is none.
+func (b *boot) prevBytes() []byte {
+	b.t.Helper()
+	data, errRead := os.ReadFile(b.configPath() + ".prev")
+	if os.IsNotExist(errRead) {
+		return nil
+	}
+	if errRead != nil {
+		b.t.Fatalf("read prev: %v", errRead)
+	}
+	return data
+}
+
+// writeConfig replaces the saved config with text, as a hand edit or a management write would.
+func (b *boot) writeConfig(text []byte) {
+	b.t.Helper()
+	if errWrite := os.WriteFile(b.configPath(), text, 0o600); errWrite != nil {
+		b.t.Fatalf("write config: %v", errWrite)
+	}
+}
+
+func TestBootRefusesAGroupBesideTheOneItWrote(t *testing.T) {
+	// G6 and C5: the outside prefix alone proves nothing. Beside the group boot wrote, a second group or a
+	// second key under the same prefix is something boot cannot prove it wrote: boot refuses to start and
+	// rewrites neither the config nor its previous copy (the second credential is never lost).
+	for name, tc := range map[string]struct {
+		edit      func(b *boot)
+		unenrolls bool
+	}{
+		"a second Codex group under the outside prefix": {edit: func(b *boot) {
+			cfg := b.hubStart()
+			cfg.CodexKey = append(cfg.CodexKey, config.CodexKey{APIKey: "test-other-key", BaseURL: "https://other.example.invalid", Prefix: "outside"})
+			b.hubSave(cfg)
+		}},
+		"a second Codex group, the enrollment removed": {unenrolls: true, edit: func(b *boot) {
+			cfg := b.hubStart()
+			cfg.CodexKey = append(cfg.CodexKey, config.CodexKey{APIKey: "test-other-key", BaseURL: "https://other.example.invalid", Prefix: "outside"})
+			b.hubSave(cfg)
+		}},
+		"a Claude group under the outside prefix": {edit: func(b *boot) {
+			cfg := b.hubStart()
+			cfg.ClaudeKey = append(cfg.ClaudeKey, config.ClaudeKey{APIKey: "test-other-key", BaseURL: "https://other.example.invalid", Prefix: "outside"})
+			b.hubSave(cfg)
+		}},
+		"a second key in the outside group": {edit: func(b *boot) {
+			var out []string
+			for _, line := range strings.Split(string(b.read()), "\n") {
+				out = append(out, line)
+				if strings.Contains(line, testOutsideKey1) && strings.Contains(line, "api-key") {
+					out = append(out, strings.Replace(line, testOutsideKey1, "test-other-key", 1))
+				}
+			}
+			b.writeConfig([]byte(strings.Join(out, "\n")))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll("responses", testOutsideKey1)
+			b.mustRun()
+			b.hubSave(b.hubStart())
+			tc.edit(b)
+			if !bytes.Contains(b.read(), []byte("test-other-key")) {
+				t.Fatalf("the edit left no second credential:\n%s", b.read())
+			}
+			if tc.unenrolls {
+				b.unenroll()
+			}
+			before, prev := b.read(), b.prevBytes()
+			out, errRun := b.run()
+			if errRun == nil {
+				t.Fatalf("boot started on an api-keys block it cannot prove it wrote:\n%s", out)
+			}
+			if !bytes.Equal(b.read(), before) || !bytes.Equal(b.prevBytes(), prev) {
+				t.Fatalf("boot rewrote the config or its previous copy before refusing:\n%s", out)
+			}
+			if found := filesHolding(t, b.dataDir, "test-other-key"); len(found) == 0 {
+				t.Fatal("the second credential is gone from the volume")
+			}
+		})
+	}
+}
+
+func TestLaterBootNeverServesAGroupItCannotTakeOut(t *testing.T) {
+	// G7: the saved config written as one JSON object (valid YAML): the block cannot be cut out by its lines,
+	// and a removal that leaves the group in place must never pass for one.
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+	b.enroll("responses", testOutsideKey1)
+	b.mustRun()
+	b.hubSave(b.hubStart())
+	var doc map[string]any
+	if errParse := yaml.Unmarshal(b.read(), &doc); errParse != nil {
+		t.Fatalf("parse saved config: %v", errParse)
+	}
+	flow, errJSON := json.Marshal(doc)
+	if errJSON != nil {
+		t.Fatalf("json: %v", errJSON)
+	}
+	b.writeConfig(flow)
+	if n := len(b.load().CodexKey); n != 1 {
+		t.Fatalf("control: the hub reads %d outside groups from the JSON config, want 1", n)
+	}
+	delete(b.env, "CENTRAL_HUB_OUTSIDE_MODELS")
+	out, errRun := b.run()
+	if errRun == nil && len(b.load().CodexKey) != 0 {
+		t.Fatalf("boot started the hub on the outside group it was to remove:\n%s", out)
+	}
+}
+
+func TestBootRefusesALegacyUpstreamField(t *testing.T) {
+	// G7: the hub's loader still reads the pre-v8 top-level provider fields (codex-api-key, ...) in a v8 file.
+	// Boot owns api-keys only, so such a field is a group it cannot see: it refuses to start.
+	b := newBoot(t)
+	b.mustRun()
+	b.hubSave(b.hubStart())
+	legacy := append(append([]byte(nil), b.read()...),
+		[]byte("\ncodex-api-key:\n  - api-key: \"test-other-key\"\n    base-url: \"https://other.example.invalid\"\n")...)
+	b.writeConfig(legacy)
+	if n := len(b.load().CodexKey); n != 1 {
+		t.Fatalf("control: the hub reads %d Codex groups from the legacy field, want 1", n)
+	}
+	if errValidate := config.ValidateV8Config(legacy); errValidate == nil {
+		t.Fatal("control: the hub's own v8 check accepts the legacy field")
+	}
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("boot started a hub with a legacy upstream field:\n%s", out)
+	}
+}
+
+func TestBootRefusesRequestLoggingTurnedOn(t *testing.T) {
+	// G1: the error-log switch is one of two ways the hub keeps prompts and the upstream address on the volume;
+	// full request logging is the other.
+	b := newBoot(t)
+	b.mustRun()
+	if found := logsKeepingTheAddressAfterOneUpstreamError(t, true, true); len(found) == 0 {
+		t.Fatal("control: with request logging on and error logs off, the middleware kept no file (this test would prove nothing)")
+	}
+	cfg := b.hubStart()
+	cfg.RequestLog = true
+	b.hubSave(cfg)
+	if !b.load().RequestLog {
+		t.Fatal("the save did not turn request logging on")
+	}
+	out, errRun := b.run()
+	if errRun == nil {
+		t.Fatalf("entrypoint succeeded on a config with request logging on:\n%s", out)
+	}
+	if !strings.Contains(out, "request-log") {
+		t.Fatalf("the refusal does not name request logging:\n%s", out)
+	}
+}
+
+// logsKeepingTheAddressAfterOneUpstreamError is errorLogsAfterOneUpstreamError
+// for every file the middleware writes: it returns the files that hold the
+// upstream address the failed call's answer named.
+func logsKeepingTheAddressAfterOneUpstreamError(t *testing.T, requestLog bool, disabled bool) []string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	logsDir := t.TempDir()
+	requestLogger := logging.NewFileRequestLogger(requestLog, logsDir, "", 3)
+	requestLogger.SetErrorLogsDisabled(disabled)
+	router := gin.New()
+	router.Use(middleware.RequestLoggingMiddleware(requestLogger))
+	router.POST("/v1/messages", func(c *gin.Context) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": "upstream " + testOutsideURL + " refused"}})
+	})
+	body := `{"model":"outside/test-model","stream":true,"messages":[{"role":"user","content":"a private prompt"}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(httptest.NewRecorder(), request)
+	return filesHolding(t, logsDir, strings.TrimPrefix(testOutsideURL, "https://"))
+}
+
+func TestBootTakesTheOutsideGroupOutOfAnInheritedPreviousCopy(t *testing.T) {
+	// G2: a config.yaml.prev an earlier build left with the outside group in it. A boot that changes nothing
+	// in config.yaml still takes the group out of the copy.
+	b := newBoot(t)
+	b.enroll("messages", testOutsideKey1)
+	b.mustRun()
+	b.hubSave(b.hubStart())
+	if errWrite := os.WriteFile(b.configPath()+".prev", b.read(), 0o600); errWrite != nil {
+		t.Fatalf("write prev: %v", errWrite)
+	}
+	b.unenroll()
+	b.enroll("messages", testOutsideKey2)
+	b.mustRun()
+	b.mustRun()
+	if prev := b.prevBytes(); bytes.Contains(prev, []byte(testOutsideKey1)) || bytes.Contains(prev, []byte(testOutsideKey2)) {
+		t.Fatalf("the previous copy keeps an outside key:\n%s", prev)
+	}
+	// And the first case exactly: nothing to change, an old copy still holding the group.
+	if errWrite := os.WriteFile(b.configPath()+".prev", b.read(), 0o600); errWrite != nil {
+		t.Fatalf("write prev: %v", errWrite)
+	}
+	before := b.read()
+	b.mustRun()
+	if !bytes.Equal(b.read(), before) {
+		t.Fatal("control: the boot changed config.yaml")
+	}
+	if prev := b.prevBytes(); bytes.Contains(prev, []byte(testOutsideKey2)) {
+		t.Fatalf("an unchanged boot left the outside key in the previous copy:\n%s", prev)
+	}
+}
+
+func TestBootWritesNeverTouchAPlantedTemporaryName(t *testing.T) {
+	// N12 and C18: each write goes through a temporary file of its own, created exclusively; a fixed name
+	// would be one the volume's user can plant.
+	b := newBoot(t)
+	if errMkdir := os.MkdirAll(filepath.Join(b.dataDir, "config.yaml.tmp"), 0o700); errMkdir != nil {
+		t.Fatalf("mkdir: %v", errMkdir)
+	}
+	b.mustRun()
+	if info, errStat := os.Stat(filepath.Join(b.dataDir, "config.yaml.tmp")); errStat != nil || !info.IsDir() {
+		t.Fatalf("boot removed or replaced a planted temporary name: %v", errStat)
+	}
+	if _, errStat := os.Stat(b.configPath()); errStat != nil {
+		t.Fatalf("no config written: %v", errStat)
+	}
+}
+
+func TestAnEnrollmentKeyIsWrittenExactlyAsSaved(t *testing.T) {
+	// C20: a key may hold "@...@"; the render fills the template's own markers once and never the values.
+	for _, key := range []string{"sk-@OUTSIDE_PREFIX@-abcdefgh", "sk-@NOT_A_MARKER@-abcdefgh", "sk-@OUTSIDE_API_KEY@@x"} {
+		t.Run(key, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll("responses", key)
+			out := b.mustRun()
+			cfg := b.load()
+			if len(cfg.CodexKey) != 1 || cfg.CodexKey[0].APIKey != key || cfg.CodexKey[0].Prefix != "outside" {
+				t.Fatalf("the outside group does not hold the saved key exactly (%d groups):\n%s", len(cfg.CodexKey), out)
+			}
+		})
+	}
+}
+
+// egressURL is where the outside group's calls go first: the door's egress guard on loopback.
+const egressURL = "http://127.0.0.1:8318"
+
+func TestTheOutsideGroupCallsOutThroughTheEgressGuard(t *testing.T) {
+	// C12: the enrollment's public-address check is done again on every connection the hub makes for the
+	// outside group (every redirect, every new DNS answer), by the door's egress guard.
+	for _, shape := range []string{"messages", "responses", "chat"} {
+		t.Run(shape, func(t *testing.T) {
+			b := newBoot(t)
+			b.env["CENTRAL_HUB_OUTSIDE_MODELS"] = "test-model"
+			b.enroll(shape, testOutsideKey1)
+			b.mustRun()
+			cfg := b.load()
+			var proxies []string
+			for _, key := range cfg.ClaudeKey {
+				proxies = append(proxies, key.ProxyURL)
+			}
+			for _, key := range cfg.CodexKey {
+				proxies = append(proxies, key.ProxyURL)
+			}
+			for _, group := range cfg.OpenAICompatibility {
+				for _, entry := range group.APIKeyEntries {
+					proxies = append(proxies, entry.ProxyURL)
+				}
+			}
+			if len(proxies) != 1 || proxies[0] != egressURL {
+				t.Fatalf("%s: the outside group's proxies = %q, want [%s]", shape, proxies, egressURL)
+			}
+		})
+	}
+	for _, port := range []string{"8080", "8317", "0", "x"} {
+		b := newBoot(t)
+		b.env["CENTRAL_HUB_EGRESS_PORT"] = port
+		if out, errRun := b.run(); errRun == nil {
+			t.Fatalf("entrypoint succeeded with the egress port %s:\n%s", port, out)
+		}
+	}
+}
+
+func TestBootAsRootHandsOverOnlyTheVolumeItself(t *testing.T) {
+	// N11: root changes the owner of the volume's own directory, never recursively through what the hub's
+	// user has written there.
+	stub := t.TempDir()
+	record := filepath.Join(stub, "chown-calls")
+	for name, body := range map[string]string{
+		"id":      "#!/bin/sh\nif [ \"$1\" = -u ] && [ -z \"${STUB_DROPPED:-}\" ]; then echo 0; else exec /usr/bin/id \"$@\"; fi\n",
+		"chown":   "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+		"setpriv": "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nSTUB_DROPPED=1 exec \"$@\"\n",
+	} {
+		if errWrite := os.WriteFile(filepath.Join(stub, name), []byte(body), 0o700); errWrite != nil {
+			t.Fatalf("write %s: %v", name, errWrite)
+		}
+	}
+	b := newBoot(t)
+	b.env["CENTRAL_HUB_USER"] = "hub"
+	b.env["STUB_RECORD"] = record
+	cmd := exec.Command("sh", filepath.Join(b.dir, "entrypoint.sh"))
+	cmd.Env = []string{
+		"PATH=" + stub + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"CENTRAL_HUB_DATA_DIR=" + b.dataDir,
+		"CENTRAL_HUB_TEMPLATE_DIR=" + b.dir,
+		"CENTRAL_HUB_PYTHON=" + b.python,
+		"CENTRAL_HUB_PREPARE_ONLY=1",
+	}
+	for key, value := range b.env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	out, errRun := cmd.CombinedOutput()
+	if errRun != nil {
+		t.Fatalf("entrypoint as root failed: %v\n%s", errRun, out)
+	}
+	calls, errRead := os.ReadFile(record)
+	if errRead != nil {
+		t.Fatalf("no chown recorded: %v", errRead)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if strings.Contains(" "+call+" ", " -R ") || !strings.HasSuffix(call, " "+b.dataDir) {
+			t.Fatalf("root's chown is %q: it must name only the volume's directory, without -R", call)
+		}
+	}
 }

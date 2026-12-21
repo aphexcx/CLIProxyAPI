@@ -255,9 +255,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	sawOutputDelta := false
+	// The name of the SSE event being read: an error name counts before or after the event's data.
+	var eventName helps.CodexSSEEventName
 	if buffering {
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			eventName.Observe(line)
 			if budgetExhausted {
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
 				initialChunks = nil
@@ -311,6 +314,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					bootstrapTerminalErr = streamErr
 					break
 				}
+				if eventName.IsError() {
+					// The event is named an error and its data is no failure the executor reads: whatever the data
+					// says (a terminal success included), it never passes as an ordinary event.
+					closeBootstrapBody()
+					streamErr := newCodexErrorEventNameStreamError()
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					reporter.PublishFailure(ctx, streamErr)
+					bootstrapTerminalErr = streamErr
+					break
+				}
 				if helps.HasMeaningfulCodexOutputDelta(data) {
 					sawOutputDelta = true
 				}
@@ -358,6 +371,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				// Non-data lines also need owned storage before translation can retain them.
 				translatedLine = bytes.Clone(line)
 				isHandshake = true
+			}
+
+			if terminalSuccess && helps.ReadCodexTerminalEventTail(scanner, &eventName) {
+				// The terminal's own event was named an error: it is never delivered.
+				closeBootstrapBody()
+				streamErr := newCodexErrorEventNameStreamError()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				reporter.PublishFailure(ctx, streamErr)
+				bootstrapTerminalErr = streamErr
+				break
 			}
 
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
@@ -474,6 +497,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}()
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			eventName.Observe(line)
 			var translatedLine []byte
 			terminalSuccess := false
 			isIncompleteEvent := false
@@ -496,6 +520,18 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 						}
 						return
 					}
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					reporter.PublishFailure(ctx, streamErr)
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if eventName.IsError() {
+					// The event is named an error and its data is no failure the executor reads: whatever the data
+					// says (a terminal success included), it never passes as an ordinary event.
+					streamErr := newCodexErrorEventNameStreamError()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
 					select {
@@ -540,6 +576,17 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 			} else {
 				translatedLine = bytes.Clone(line)
+			}
+			if terminalSuccess && helps.ReadCodexTerminalEventTail(scanner, &eventName) {
+				// The terminal's own event was named an error: it is never delivered.
+				streamErr := newCodexErrorEventNameStreamError()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				reporter.PublishFailure(ctx, streamErr)
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+				case <-ctx.Done():
+				}
+				return
 			}
 
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)

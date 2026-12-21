@@ -16,6 +16,14 @@ import (
 
 const codexIncompleteStreamMessage = "stream error: stream disconnected before completion: stream closed before response.completed"
 
+// codexErrorEventNameMessage: an event the upstream named an error (event: error, response.failed or
+// response.error), whatever its data says. Its terminal, if its data held one, is never delivered.
+const codexErrorEventNameMessage = "stream error: upstream named a stream event an error"
+
+func newCodexErrorEventNameStreamError() statusErr {
+	return statusErr{code: http.StatusBadGateway, msg: codexErrorEventNameMessage, requestScoped: true}
+}
+
 type codexIncompleteStreamError struct {
 	statusErr
 }

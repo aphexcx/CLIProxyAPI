@@ -17,19 +17,30 @@ entrypoint.sh runs this at every boot. It:
    dir>/outside.json, written by the door's one-time enrollment page): written
    in the enrollment's shape when it is there, removed when it is not, and
    removed too when the enrollment cannot be applied (the hub never starts on
-   a previous outside group). It refuses to start when `api-keys` holds a
-   group it cannot prove it wrote: it may neither remove that nor serve it.
-   Every candidate is parsed and compared with the saved file before it
-   replaces it, and the saved file, without its outside group, is kept beside
-   it as config.yaml.prev (never while it still holds the management secret
-   unhashed);
+   a previous outside group). It refuses to start, before it writes anything,
+   when `api-keys` holds anything but the one group it writes (one group, one
+   key: the prefix alone proves nothing): it may neither remove that nor serve
+   it. Every candidate is parsed and checked against the saved file before it
+   replaces it (an unchanged one too: a removal the line-based cut cannot make
+   never passes for one), and the saved file, without its outside group, is
+   kept beside it as config.yaml.prev (never while it still holds the
+   management secret unhashed); a previous copy an earlier build left is cut
+   free of its outside group at every boot. The outside group calls out
+   through the door's egress guard (its proxy-url);
 4. refuses to let the hub start on a config that would open management to
-   remote callers, serve every caller, listen anywhere but loopback, or write
-   error logs (they keep prompts and the upstream address on the volume);
+   remote callers, serve every caller, listen anywhere but loopback, write
+   error logs or request logs (they keep prompts and the upstream address on
+   the volume), or hold a top-level field outside the v8 layout (the hub still
+   reads the old spellings, past what this boot owns and checks);
 5. refuses to let the hub start when a client key carries a monthly cap and
-   the hub's usage ledger is missing, unreadable or of an unknown version (the
-   hub would count every cap from zero), and starts an empty ledger while no
-   key carries a cap, so a missing ledger always means a lost one.
+   the hub's usage ledger is missing, unreadable or of an unknown version, as
+   the hub's own decoder reads it (the hub would count every cap from zero),
+   and starts an empty ledger while no key carries a cap, so a missing ledger
+   always means a lost one.
+
+Every file it writes goes through a temporary file of its own, created
+exclusively, and the folder is synced after the rename; no open of a file on
+the volume ever waits (a FIFO in a file's place is refused).
 
 It never touches client keys or seats, and it never prints a secret. The door
 (door.py) and the admin road (hubadmin.py) import it, so the enrollment's
@@ -37,13 +48,16 @@ checks and the outside group's shape have one source.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import stat
 import sys
+import tempfile
 from urllib.parse import urlsplit
 
 import yaml
@@ -107,6 +121,19 @@ HEADER_REFUSED = re.compile(r"(?i)(authorization|host|content-length|content-typ
                             r"via|x-real-ip|x-management-key|x-forwarded-.*|proxy-.*|x-api-key)")
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 DOOR_PORT_DEFAULT = 8080
+# The door's egress guard on loopback (door.py): the outside group's proxy, through which every connection the hub
+# makes for it (each redirect, each new DNS answer) is checked against the enrollment's public-address rule.
+EGRESS_PORT_DEFAULT = 8318
+HUB_PORT = 8317
+# The top-level sections of the v8 layout (internal/config/config_v8.go, v8AllowedRoots). The hub's loader still
+# reads the pre-v8 fields too (codex-api-key, request-log, api-key-policies, ...), which this boot never sees: a
+# config holding one is refused, as the hub's own v8 check refuses it.
+V8_ROOTS = frozenset(("access", "api-keys", "client", "config-version", "credentials", "management", "models",
+                      "multimedia", "oauth", "observability", "plugins", "quota-exceeded", "requests", "routing",
+                      "server", "upstream"))
+# The fields of the one group boot writes (the outside group templates), and of its one key.
+GROUP_FIELDS = frozenset(("name", "base-url", "prefix", "priority", "request-retry", "models", "keys"))
+KEY_FIELDS = frozenset(("api-key", "proxy-url"))
 # The hub's usage ledger beside its config (sdk/cliproxy/service_lifecycle.go), in the one version it reads
 # (sdk/cliproxy/auth/client_key_meter.go). The hub sets aside a ledger it cannot read and counts from zero.
 METER_NAME = "config.yaml.client-key-usage"
@@ -175,12 +202,11 @@ def quote(value):
 
 
 def fill(template, values):
-    text = template
-    for name, value in values.items():
-        text = text.replace("@" + name + "@", value)
-    if PLACEHOLDER.search(text):
-        raise Refused("a placeholder is left unfilled: %s" % PLACEHOLDER.search(text).group(0))
-    return text
+    """The template with each of its markers replaced, in one pass: a value that holds "@NAME@" stays as it is."""
+    missing = sorted({m.group(0) for m in PLACEHOLDER.finditer(template)} - {"@%s@" % name for name in values})
+    if missing:
+        raise Refused("a placeholder is left unfilled: %s" % missing[0])
+    return PLACEHOLDER.sub(lambda m: values[m.group(0)[1:-1]], template)
 
 
 def render_first_boot(template, management_secret, auth_dir):
@@ -256,21 +282,48 @@ def record_path(data_dir):
     return os.path.join(data_dir, RECORD_NAME)
 
 
+def open_regular(path):
+    """A read-only descriptor of path, which must be a regular file and no link; FileNotFoundError when there is
+    none, OSError otherwise. The open never waits (a FIFO in its place is refused, not waited on)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_shared(path):
+    """The text of the hub's saved config, read under a shared flock: the hub rewrites the file in place under an
+    exclusive one (internal/config/config_file.go), so a read never sees half of a write. FileNotFoundError when
+    there is none."""
+    fd = open_regular(path)
+    with os.fdopen(fd, "rb") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        try:
+            return handle.read().decode("utf-8")
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def read_record(data_dir):
     """The saved enrollment, None when there is none, or Refused.
 
-    The file must be a regular file of this user, readable by no one else.
+    The file must be a regular file of this user, of mode 0600 exactly.
     """
     path = record_path(data_dir)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_regular(path)
     except FileNotFoundError:
         return None
     except OSError as err:
-        raise Refused("%s cannot be opened (%s)" % (RECORD_NAME, type(err).__name__))
+        raise Refused("%s cannot be opened as a file (%s)" % (RECORD_NAME, type(err).__name__))
     with os.fdopen(fd, encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise Refused("%s is not a 0600 file of this user" % RECORD_NAME)
         try:
             record = json.load(handle)
@@ -285,11 +338,7 @@ def write_record(data_dir, record):
 
 
 def remove_record(data_dir):
-    try:
-        os.unlink(record_path(data_dir))
-        return True
-    except FileNotFoundError:
-        return False
+    return remove_file(record_path(data_dir))
 
 
 # ---- the outside group's settings ---------------------------------------------
@@ -369,9 +418,18 @@ def outside_block(template_dir, env, record):
         "OUTSIDE_API_KEY": quote(record["api-key"]),
         "OUTSIDE_PREFIX": quote(outside_prefix(env, models)),
         "OUTSIDE_PRIORITY": str(int(priority)),
+        "OUTSIDE_PROXY": quote(egress_url(env)),
     }
     values["OUTSIDE_MODELS"] = json.dumps(listed)
-    return fill(template, values)
+    block = fill(template, values)
+    # The group must hold the enrollment's values exactly as saved, and be one group boot can prove it wrote.
+    owned = parse(block, "the outside group template").get(OWNED_KEY)
+    check_owned_mapping(owned, env)
+    group = owned.get(SHAPES[shape]["provider"], [None])[0] if isinstance(owned, dict) else None
+    if not isinstance(group, dict) or group.get("base-url") != record["base-url"] or \
+            group["keys"][0].get("api-key") != record["api-key"]:
+        raise Refused("the outside group template does not render the enrollment's address and key as saved")
+    return block
 
 
 def outside_mapping(template_dir, env, record):
@@ -383,6 +441,20 @@ def outside_mapping(template_dir, env, record):
     if not isinstance(owned, dict) or len(owned) != 1:
         raise Refused("the outside group template is not one api-keys provider")
     return owned
+
+
+def egress_port(env):
+    """The door's egress guard's port on loopback (CENTRAL_HUB_EGRESS_PORT), checked."""
+    raw = env.get("CENTRAL_HUB_EGRESS_PORT", str(EGRESS_PORT_DEFAULT)).strip()
+    if not raw.isdigit() or not 0 < int(raw) < 65536:
+        raise Refused("CENTRAL_HUB_EGRESS_PORT is not a port")
+    if int(raw) in (door_port(env), HUB_PORT):
+        raise Refused("CENTRAL_HUB_EGRESS_PORT is the door's or the hub's port")
+    return int(raw)
+
+
+def egress_url(env):
+    return "http://127.0.0.1:%d" % egress_port(env)
 
 
 def strip_owned(text):
@@ -420,8 +492,10 @@ def strip_owned(text):
 def check_owned_mapping(owned, env):
     """Refuse when an api-keys mapping holds anything this folder did not write.
 
-    Each of the three providers may hold only groups with the outside prefix,
-    so the outside group never shares its credential group with another key.
+    The prefix alone proves nothing: the mapping may hold at most one group, in one of the three providers, with
+    the outside prefix, the name "outside", only the fields the templates write, and one key (its proxy, when it
+    names one, the door's egress guard). Anything else (a second group or a second key under the same prefix
+    included) is a credential boot cannot prove it wrote, so it may neither remove it nor serve it.
     """
     if owned is None:
         return
@@ -431,13 +505,27 @@ def check_owned_mapping(owned, env):
     if others:
         raise Refused("api-keys holds groups this entrypoint does not own: " + ", ".join(others))
     prefix = prefix_setting(env)
+    groups = []
     for provider in PROVIDERS:
-        groups = owned.get(provider) or []
-        if not isinstance(groups, list):
+        listed = owned.get(provider)
+        if listed is None:
+            continue
+        if not isinstance(listed, list):
             raise Refused("api-keys.%s is not a list" % provider)
-        for group in groups:
+        for group in listed:
             if not isinstance(group, dict) or group.get("prefix") != prefix:
                 raise Refused("api-keys.%s holds a group without the outside prefix" % provider)
+            groups.append((provider, group))
+    if len(groups) > 1:
+        raise Refused("api-keys holds %d groups under the outside prefix: boot writes one, and cannot tell which "
+                      "one it wrote" % len(groups))
+    for provider, group in groups:
+        keys = group.get("keys")
+        if group.get("name") != "outside" or set(group) - GROUP_FIELDS or not isinstance(keys, list) or \
+                len(keys) != 1 or not isinstance(keys[0], dict) or set(keys[0]) - KEY_FIELDS or \
+                not isinstance(keys[0].get("api-key"), str) or keys[0].get("proxy-url", egress_url(env)) != egress_url(env):
+            raise Refused("api-keys.%s holds a group under the outside prefix that is not the one group, with its one "
+                          "key, that boot writes" % provider)
 
 
 def check_owned(doc, env):
@@ -454,16 +542,18 @@ def without_owned(doc):
 
 
 def compose(current, current_doc, block, env):
-    """The candidate config text, checked; equal to current when nothing changes."""
+    """The candidate config text, checked; equal to current when nothing changes.
+
+    The checks hold for an unchanged candidate too: a layout the line-based cut cannot take the block out of (the
+    whole file as one JSON object, say) leaves the text as it is, and that must never pass for a removal.
+    """
     check_owned(current_doc, env)
     candidate = strip_owned(current)
     if block is not None:
         if candidate and not candidate.endswith("\n"):
             candidate += "\n"
         candidate += BEGIN_LINE + block.rstrip("\n") + "\n" + END_LINE
-    if candidate == current:
-        return current
-    candidate_doc = parse(candidate, "the candidate config")
+    candidate_doc = current_doc if candidate == current else parse(candidate, "the candidate config")
     if without_owned(candidate_doc) != without_owned(current_doc):
         raise Refused("the candidate config differs from the saved one outside api-keys")
     if block is None:
@@ -565,30 +655,60 @@ def gate(text, env=None):
         raise Refused("the config trusts forwarded client-IP headers (trusted-proxies)")
     if server.get("host") not in LOOPBACK:
         raise Refused("the config's server.host is not loopback: only the door may listen beyond the machine")
-    if server.get("port") == door_port(env):
-        raise Refused("the config's server.port is the door's port")
+    if server.get("port") in (door_port(env), egress_port(env)):
+        raise Refused("the config's server.port is the door's or its egress guard's port")
+    legacy = sorted(str(name) for name in doc if name not in V8_ROOTS)
+    if legacy:
+        raise Refused("the config holds top-level fields outside the v8 layout (%s): the hub still reads the old "
+                      "spellings, past what this boot owns and checks" % ", ".join(legacy))
     if not client_keys(doc):
         raise Refused("the config has no client key: the hub would serve every caller")
     if not error_logs_off(doc):
         raise Refused("the config leaves error logs on (observability.logs.disable-error-logs is not true): the hub "
                       "would keep prompts and the upstream address on the volume")
+    if request_log_on(doc):
+        raise Refused("the config turns request logging on (observability.logs.request-log): the hub would keep "
+                      "prompts and the upstream address on the volume")
+
+
+def _logs(doc):
+    observability = doc.get("observability") if isinstance(doc.get("observability"), dict) else {}
+    return observability.get("logs") if isinstance(observability.get("logs"), dict) else {}
 
 
 def error_logs_off(doc):
     """True when the config turns the hub's error log files off (the v8 layout)."""
-    observability = doc.get("observability") if isinstance(doc.get("observability"), dict) else {}
-    logs = observability.get("logs") if isinstance(observability.get("logs"), dict) else {}
-    return logs.get("disable-error-logs") is True
+    return _logs(doc).get("disable-error-logs") is True
+
+
+def request_log_on(doc):
+    """True when the config turns the hub's full request log on (the v8 layout)."""
+    return _logs(doc).get("request-log") not in (False, None)
+
+
+def logs_off(doc):
+    """True when the hub would keep no prompt in a file: error logs off and request logging not on."""
+    return error_logs_off(doc) and not request_log_on(doc)
 
 
 # ---- the usage ledger ----------------------------------------------------------------
 
+def _positive(number):
+    return isinstance(number, (int, float)) and not isinstance(number, bool) and number > 0
+
+
 def cap_set(cap):
-    """True when a monthly cap entry caps something (the door admits only keys with one on every group)."""
+    """True when a monthly cap entry caps something, as the hub reads it (MonthlyCap.Set): a ledger then matters."""
     if not isinstance(cap, dict):
         return False
-    numbers = [cap.get("usd"), cap.get("tokens")] + list((cap.get("model-tokens") or {}).values())
-    return any(isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 for n in numbers)
+    model_tokens = cap.get("model-tokens") if isinstance(cap.get("model-tokens"), dict) else {}
+    return any(_positive(n) for n in [cap.get("usd"), cap.get("tokens")] + list(model_tokens.values()))
+
+
+def cap_covers_every_model(cap):
+    """True when a monthly cap entry caps every model of its group: a cost or token cap of the group itself. A cap
+    on some models only (model-tokens) leaves every other model of the group uncapped at the hub (TokenCapFor)."""
+    return isinstance(cap, dict) and (_positive(cap.get("usd")) or _positive(cap.get("tokens")))
 
 
 def capped(doc):
@@ -602,43 +722,77 @@ def capped(doc):
     return False
 
 
-def ledger_readable(path):
-    """True when the hub would read the ledger at path as it is: a regular file, JSON, the version it reads, and
-    rows it can decode. Never raises."""
+class _Object(list):
+    """A JSON object as its (name, value) pairs, every one of them, in order (a repeated name included)."""
+
+
+def _no_constant(name):
+    raise ValueError("%s is not JSON" % name)
+
+
+def _go_name(name):
+    """A field name as Go's encoding/json matches it: in any case (simple case folding, so the Kelvin sign is a k
+    and the long s an s)."""
+    return name.replace("\u017f", "s").lower()
+
+
+def _go_int64(value):
+    return type(value) is int and -(2 ** 63) <= value < 2 ** 63
+
+
+def _go_float64(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _ledger_row(row):
+    for name, value in row:
+        field = _go_name(name)
+        if value is None:
+            continue
+        if field in METER_TEXT_FIELDS and not isinstance(value, str):
+            return False
+        if field in METER_COUNT_FIELDS and not _go_int64(value):
+            return False
+        if field == "cost_usd" and not _go_float64(value):
+            return False
+    return True
+
+
+def ledger_readable(path):
+    """True when the hub's meter would read the ledger at path as it is (sdk/cliproxy/auth/client_key_meter.go,
+    json.Unmarshal): a regular file, one JSON value, every field it knows matched in any case and every repeat of
+    one decodable, each number fitting its Go type (no NaN, no infinity, no overflow), and the version it reads.
+    Never raises, and never waits on a FIFO."""
+    try:
+        fd = open_regular(path)
     except OSError:
         return False
     try:
         with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return False
-            ledger = json.loads(handle.read().decode("utf-8"))
+            ledger = json.loads(handle.read().decode("utf-8"), object_pairs_hook=_Object, parse_constant=_no_constant)
     except (OSError, ValueError):
         return False
-    if not isinstance(ledger, dict) or type(ledger.get("version")) is not int or ledger["version"] != METER_VERSION:
+    if not isinstance(ledger, _Object):
         return False
-    rows = ledger.get("rows")
-    if rows is None:
-        return True
-    if not isinstance(rows, list):
-        return False
-    for row in rows:
-        if row is None:
-            continue
-        if not isinstance(row, dict):
-            return False
-        for name in METER_TEXT_FIELDS:
-            if row.get(name) is not None and not isinstance(row[name], str):
+    version = None
+    for name, value in ledger:
+        field = _go_name(name)
+        if field == "version":
+            if value is not None and not _go_int64(value):
                 return False
-        for name in METER_COUNT_FIELDS:
-            value = row.get(name)
-            if value is not None and (type(value) is not int or not -(2 ** 63) <= value < 2 ** 63):
+            version = 0 if value is None else value
+        elif field == "rows" and value is not None:
+            if not isinstance(value, list) or isinstance(value, _Object):
                 return False
-        cost = row.get("cost_usd")
-        if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float))):
-            return False
-    return True
+            for row in value:
+                if row is not None and (not isinstance(row, _Object) or not _ledger_row(row)):
+                    return False
+    return version == METER_VERSION
 
 
 def check_ledger(data_dir, doc):
@@ -653,17 +807,56 @@ def check_ledger(data_dir, doc):
         log("usage ledger started empty (no client key carries a cap yet)")
 
 
+def sync_dir(directory):
+    """Flush a folder's own entries (a new name, a removed one) to the disk."""
+    fd = os.open(directory or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_0600(path, text):
-    """Write text to path atomically with mode 0600."""
-    tmp = path + ".tmp"
-    if os.path.lexists(tmp):
-        os.unlink(tmp)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    """Write text to path atomically with mode 0600, then sync the folder.
+
+    The text goes through a temporary file of its own beside path, created exclusively (never through a name
+    another user of the folder could plant), and replaces path in one rename.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    sync_dir(directory)
+
+
+def remove_file(path):
+    """Remove path and sync its folder; False when there was nothing to remove."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return False
+    sync_dir(os.path.dirname(path))
+    return True
+
+
+def remove_stale_temporaries(data_dir):
+    """Remove what an interrupted write_0600 left in the volume's top folder (it may hold a value since replaced)."""
+    stale = re.compile(r"(config\.yaml|config\.yaml\.prev|%s|%s|invitation\.json)\.[A-Za-z0-9_]{8}\.tmp"
+                       % (re.escape(RECORD_NAME), re.escape(METER_NAME)))
+    for name in os.listdir(data_dir):
+        path = os.path.join(data_dir, name)
+        if stale.fullmatch(name) and stat.S_ISREG(os.lstat(path).st_mode):
+            remove_file(path)
 
 
 def read(path):
@@ -729,6 +922,8 @@ def later_boot(config_path, data_dir, template_dir, env):
     except (Refused, OSError) as err:
         log("outside group not applied: %s; the hub starts without an outside group" % err)
         candidate = compose(current, current_doc, None, env)
+    # A previous copy an earlier build left may still hold an outside group: take it out at every boot.
+    clean_previous(config_path)
     if candidate == current:
         return
     state = "written" if OWNED_KEY in parse(candidate, "the new config") else "removed"
@@ -740,18 +935,51 @@ def later_boot(config_path, data_dir, template_dir, env):
         return
     # The copy never keeps the outside group: a replaced or removed address
     # and key must not outlive their group on the volume.
-    write_0600(config_path + ".prev", strip_owned(current))
+    write_0600(config_path + ".prev", without_outside(current))
     write_0600(config_path, candidate)
     log("outside group %s; the previous config, without its outside group, is kept as config.yaml.prev" % state)
+
+
+def without_outside(text):
+    """text with its api-keys block cut out, checked: Refused when the cut leaves api-keys in place."""
+    stripped = strip_owned(text)
+    if OWNED_KEY in parse(stripped, "the previous config"):
+        raise Refused("the saved config's api-keys cannot be cut out of its layout")
+    return stripped
+
+
+def clean_previous(config_path):
+    """Take the outside group out of config.yaml.prev (or remove the copy when it cannot be cut out)."""
+    path = config_path + ".prev"
+    try:
+        fd = open_regular(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        remove_file(path)
+        log("config.yaml.prev removed: it is not a file")
+        return
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        if OWNED_KEY not in parse(text, "config.yaml.prev"):
+            return
+        write_0600(path, without_outside(text))
+        log("outside group taken out of config.yaml.prev")
+    except Refused:
+        remove_file(path)
+        log("config.yaml.prev removed: its outside group could not be cut out")
 
 
 def prepare(data_dir, template_dir, env):
     refuse_other_sources(data_dir, env)
     door_port(env)
+    egress_port(env)
     door_routes(env)
     config_path = os.path.join(data_dir, "config.yaml")
     auth_dir = os.path.join(data_dir, "auths")
     os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+    remove_stale_temporaries(data_dir)
 
     if os.path.exists(config_path):
         later_boot(config_path, data_dir, template_dir, env)

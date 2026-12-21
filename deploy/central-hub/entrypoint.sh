@@ -21,11 +21,13 @@ template_dir=${CENTRAL_HUB_TEMPLATE_DIR:-/opt/central-hub}
 python=${CENTRAL_HUB_PYTHON:-python3}
 hub=${CENTRAL_HUB_BIN:-/usr/local/bin/cli-proxy-api}
 
-# Started as root (Fly mounts the volume root-owned): hand the volume to the
-# hub's user and run the rest of this script as that user.
+# Started as root (Fly mounts the volume root-owned): hand the volume's own
+# directory to the hub's user and run the rest of this script as that user.
+# Never recursively: everything below it the hub's user wrote itself, and root
+# does not walk a tree another user controls.
 if [ "$(id -u)" = 0 ] && [ -n "${CENTRAL_HUB_USER:-}" ]; then
   mkdir -p "$data_dir"
-  chown -R "$CENTRAL_HUB_USER:$CENTRAL_HUB_USER" "$data_dir"
+  chown "$CENTRAL_HUB_USER:$CENTRAL_HUB_USER" "$data_dir"
   exec setpriv --reuid="$CENTRAL_HUB_USER" --regid="$CENTRAL_HUB_USER" --init-groups -- sh "$0" "$@"
 fi
 
