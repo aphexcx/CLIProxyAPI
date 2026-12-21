@@ -362,12 +362,9 @@ def key_revoke(env, data_dir, label):
         entry = issued.get(label) or {}
         holder = label_holder(keys, policies, label, entry)
         if holder is None:
-            if entry.get("revoking"):
-                pending = entry["revoking"]
-            elif entry.get("revoked") is True:
-                return "revoked"
-            else:
+            if not entry.get("revoking"):
                 return "absent"
+            pending = entry["revoking"]  # a revoke the running hub has not confirmed yet: ask it again
         else:
             pending = holder.strip()
             if not [k for k in keys if k.strip() and k.strip() != pending]:

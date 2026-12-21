@@ -1795,12 +1795,25 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("revoked", out)
         self.hub.hold = False
         self.hub.reload()
-        code, out, err = await self.admin("key-status", "box-one")
-        self.assertEqual((code, out.split()[0]), (0, "revoked"), err)
         code, out, err = await self.admin("key-revoke", "box-one")
         self.assertEqual((code, out.strip()), (0, "revoked"), err)
         with open(os.path.join(self.data, "box-keys.json")) as handle:
             self.assertNotIn(key, handle.read(), "the record keeps a key the running hub already refuses")
+        code, out, err = await self.admin("key-status", "box-one")
+        self.assertEqual((code, out.split()[0]), (0, "revoked"), err)
+        code, out, err = await self.admin("key-revoke", "box-one")
+        self.assertEqual((code, out.strip()), (0, "absent"), err)
+        # Status alone finishes a pending revoke too.
+        await self.issue("box-three")
+        self.hub.hold = True
+        code, _, _ = await self.admin("key-revoke", "box-three")
+        self.assertEqual(code, 3)
+        self.hub.hold = False
+        self.hub.reload()
+        code, out, err = await self.admin("key-status", "box-three")
+        self.assertEqual((code, out.split()[0]), (0, "revoked"), err)
+        code, out, err = await self.admin("key-revoke", "box-three")
+        self.assertEqual((code, out.strip()), (0, "absent"), err)
         await self.issue("box-two")
         code, out, err = await self.admin("key-revoke", "box-two")
         self.assertEqual((code, out.strip()), (0, "revoked"), err)
