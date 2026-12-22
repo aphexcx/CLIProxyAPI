@@ -508,6 +508,16 @@ func applyClaudePreservedThinkingBinding(body []byte) []byte {
 	return doc.Bytes()
 }
 
+// Binding can activate thinking after Messages sampling cleanup. Only that
+// transition needs another check. In particular, count_tokens otherwise
+// preserves the caller's sampling fields even when thinking was supplied.
+func applyClaudePreservedThinkingBindingForUpstreamDoc(doc *ojson.Doc, nativeOwned bool) {
+	hadThinking := doc.Get("thinking").Exists()
+	if applyClaudePreservedThinkingBindingDoc(doc) && !hadThinking {
+		normalizeClaudeSamplingForUpstreamDoc(doc, nativeOwned)
+	}
+}
+
 func applyClaudePreservedThinkingBindingDoc(doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
