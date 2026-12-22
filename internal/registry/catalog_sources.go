@@ -413,31 +413,54 @@ func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate f
 	}
 }
 
-// fetchGeneralCatalogWithSource keeps the fork's new Claude model available
+// fetchGeneralCatalogWithSource keeps the fork's new Claude models available
 // until the official catalog catches up. Explicit catalogs remain authoritative.
 func fetchGeneralCatalogWithSource(ctx context.Context, source string) ([]byte, string, error) {
 	data, resolved, errFetch := dynamicCatalogFetcherWithSource(embeddedModelsJSON, &modelsURLs, validateCatalogBytes)(ctx, source)
 	if errFetch != nil || source != "" {
 		return data, resolved, errFetch
 	}
-	const modelID = "claude-fable-5-2"
+	forkModelIDs := []string{"claude-fable-5-2", "claude-opus-5-6"}
+	present := make(map[string]bool, len(forkModelIDs))
 	for _, model := range ojson.GetBytes(data, "claude").Array() {
-		if model.Get("id").String() == modelID {
-			return data, resolved, nil
-		}
-	}
-	for _, model := range ojson.GetBytes(embeddedModelsJSON, "claude").Array() {
-		if model.Get("id").String() == modelID {
-			// ModelInfo's response serialization hides internal capabilities.
-			// Append to the wire JSON so every existing field stays intact.
-			doc := ojson.NewDoc(data)
-			if errSet := doc.SetRawBytes("claude.-1", []byte(model.Raw)); errSet != nil {
-				return nil, resolved, errSet
+		id := model.Get("id").String()
+		for _, want := range forkModelIDs {
+			if id == want {
+				present[want] = true
 			}
-			return doc.Bytes(), resolved, nil
 		}
 	}
-	return nil, resolved, fmt.Errorf("embedded catalog is missing fork model %s", modelID)
+	missing := make([]string, 0, len(forkModelIDs))
+	for _, want := range forkModelIDs {
+		if !present[want] {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) == 0 {
+		return data, resolved, nil
+	}
+	embeddedByID := make(map[string]string, len(missing))
+	for _, model := range ojson.GetBytes(embeddedModelsJSON, "claude").Array() {
+		id := model.Get("id").String()
+		for _, want := range missing {
+			if id == want {
+				embeddedByID[want] = model.Raw
+			}
+		}
+	}
+	doc := ojson.NewDoc(data)
+	for _, want := range missing {
+		raw, ok := embeddedByID[want]
+		if !ok {
+			return nil, resolved, fmt.Errorf("embedded catalog is missing fork model %s", want)
+		}
+		// ModelInfo's response serialization hides internal capabilities.
+		// Append to the wire JSON so every existing field stays intact.
+		if errSet := doc.SetRawBytes("claude.-1", []byte(raw)); errSet != nil {
+			return nil, resolved, errSet
+		}
+	}
+	return doc.Bytes(), resolved, nil
 }
 
 var generalCatalogUpdater = &catalogUpdater{

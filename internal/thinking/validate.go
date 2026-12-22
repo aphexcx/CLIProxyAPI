@@ -184,8 +184,8 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	if config.Mode == ModeNone && toFormat == "claude" {
 		if !support.ZeroAllowed {
 			if lowest, ok := lowestSupportedLevel(support.Levels); ok {
-				// Adaptive-only Claude models (for example claude-opus-5-5, claude-fable-5,
-				// and claude-fable-5-1) reject thinking.type="disabled". Like other models
+				// Adaptive-only Claude models (for example claude-opus-5-5, claude-opus-5-6,
+				// claude-fable-5, and claude-fable-5-1) reject thinking.type="disabled". Like other models
 				// that cannot be disabled, fall back to the lowest supported level.
 				config.Mode = ModeLevel
 				config.Budget = 0
