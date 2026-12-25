@@ -280,13 +280,18 @@ answered none since:
   failed token renewal or usage poll, or any other status. A credit-balance error
   that comes as a 400 does not set it, although `cooldowns` calls it
   `payment_required`. A 401 some providers' code raises before sending, because the
-  credential has no token or no base URL, does set it.
+  credential has no token or no base URL, does set it. For a credential whose group
+  is marked `outside`, the hub replaces the provider's text before it classes the
+  error, so there a 403 for a Cloudflare challenge or for a request's content sets
+  `forbidden`, and a credit-balance error sets `payment_required`. Such a credential
+  comes from the configuration and has no file, so this list has no entry for it.
 - **Changed** by a later refusal with another status: `reason` and `http_status`
   follow the newest one.
 - **Ended** by a completed answer to a request on the credential, on any model, or by
   a new sign-in. An answer to a request sent before the latest refusal does not end
   it, nor does one the hub does not recognize as a completed generation, such as a
-  token count, an image, audio or video result, or a Muse Code relay call. An
+  token count, an answer it sees cut at the token limit, a stream it sees end with no
+  terminal event, an image, audio or video result, or a Muse Code relay call. An
   automatic renewal, `/routing/cooldown/reset`, disabling the credential and a usage
   poll do not end it.
 
