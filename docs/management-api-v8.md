@@ -470,6 +470,18 @@ after adoption via `POST /v8/management/credentials/verify` (`{"name":"<file>","
 The login response includes the authorization URL and a session `state` (plus `target_auth_id`
 when targeted). Use that state for status queries and cancellation.
 
+When another account finishes a targeted built-in login, the login status is `error` with
+`"error":"Authenticated account does not match target credential"` and says why:
+
+| Field | Value |
+| --- | --- |
+| `mismatch` | `account`: the address or the account ID is known on both sides and differs. Else `organization`: one of them is known on both sides and equal, and the organization ID is known on both sides and differs. Else `unverified`. |
+| `signed_in_as` | The address that signed in, masked: the first two characters of its mailbox, `***`, `@` and the domain. Absent when `mismatch` is `unverified` or the mailbox has fewer than three characters. |
+
+A targeted built-in login never brings a removed credential back. Starting one for a credential
+the list hides returns 404, and one whose credential was removed meanwhile saves nothing and ends with
+`"error":"Target credential no longer exists"`.
+
 For Claude (`provider=claude`, also accepted as `anthropic`), `redirect=code`
 selects `https://platform.claude.com/oauth/code/callback`, which displays a
 copyable `CODE#STATE`. This supports a hub reached through a relay where the
