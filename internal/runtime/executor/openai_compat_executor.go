@@ -1437,6 +1437,9 @@ type statusErr struct {
 	aicodeScopeMissing           bool
 	tosAppealURL                 string
 	tosAppealURLText             string
+	// unsent marks a failure from before the request was sent, such as a failed
+	// token renewal; it does not state that the provider refuses requests.
+	unsent bool
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
 }
@@ -1457,6 +1460,27 @@ func (e statusErr) IsUnauthorizedRefreshAttempted() bool { return e.unauthorized
 func (e statusErr) IsAlternateTokenUnauthorized() bool   { return e.alternateTokenUnauthorized }
 func (e statusErr) IsUnclassifiedUnauthorized() bool     { return e.unclassifiedUnauthorized }
 func (e statusErr) IsTerminalUnauthorized() bool         { return e.terminalUnauthorized }
+func (e statusErr) IsUnsent() bool                       { return e.unsent }
+
+// unsentAuthErr marks a remembered renewal failure like statusErr.unsent.
+type unsentAuthErr struct{ error }
+
+func (e unsentAuthErr) Unwrap() error { return e.error }
+func (unsentAuthErr) IsUnsent() bool  { return true }
+
+// markUnsent marks a failure to build a request. Only errors that can carry an
+// account status need the mark; all others pass unchanged.
+func markUnsent(err error) error {
+	switch typed := err.(type) {
+	case statusErr:
+		typed.unsent = true
+		return typed
+	case *cliproxyauth.Error:
+		return unsentAuthErr{typed}
+	default:
+		return err
+	}
+}
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }

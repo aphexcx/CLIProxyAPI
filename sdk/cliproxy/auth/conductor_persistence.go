@@ -471,6 +471,7 @@ func preserveManagerOwnedRuntimeState(target, current *Auth) {
 	target.AdoptedAt = current.AdoptedAt
 	target.InferenceVerified = current.InferenceVerified
 	target.LastInferenceVerifiedAt = current.LastInferenceVerifiedAt
+	target.refusal = current.refusal
 	target.RenewalVerified = current.RenewalVerified
 	target.LastRenewalVerifiedAt = current.LastRenewalVerifiedAt
 }
