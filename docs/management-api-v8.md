@@ -279,15 +279,16 @@ answered none since:
   transport error, a 401 of an alternate token or one the hub could not classify, a
   failed token renewal or usage poll, or any other status. A credit-balance error
   that comes as a 400 does not set it, although `cooldowns` calls it
-  `payment_required`. A 401 the hub raises itself, because the credential has no token
-  or no base URL to send a request with, does set it.
+  `payment_required`. A 401 some providers' code raises before sending, because the
+  credential has no token or no base URL, does set it.
 - **Changed** by a later refusal with another status: `reason` and `http_status`
   follow the newest one.
 - **Ended** by a completed answer to a request on the credential, on any model, or by
   a new sign-in. An answer to a request sent before the latest refusal does not end
-  it, nor does one the hub does not recognize as a completed generation: a token
-  count, a plain image result, a Muse Code relay call. An automatic renewal,
-  `/routing/cooldown/reset`, disabling the credential and a usage poll do not end it.
+  it, nor does one the hub does not recognize as a completed generation, such as a
+  token count, an image, audio or video result, or a Muse Code relay call. An
+  automatic renewal, `/routing/cooldown/reset`, disabling the credential and a usage
+  poll do not end it.
 
 This differs from `cooldowns`, which lists running timers only: the cooldown of a
 refused model ends after 30 minutes, the refusal does not. The field reports; it

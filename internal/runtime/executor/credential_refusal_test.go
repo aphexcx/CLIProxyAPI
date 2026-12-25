@@ -15,48 +15,76 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-// A token about to expire is renewed while the request is built. The provider's 403 to
-// that renewal answers no request, unlike its 403 to the request itself.
+// Tokens are renewed or exchanged while a request is built. The provider's no to
+// that answers no request, unlike its no to the request itself.
 func TestAntigravityRefusalComesFromTheRequestNotTheRenewal(t *testing.T) {
-	const model = "gemini-4-carbon-high"
+	const model = "gemini-2.5-flash"
+	accountDisabled := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED"}]}}`
 	for _, tc := range []struct {
-		name     string
-		expiring bool
-	}{{"renewal", true}, {"request", false}} {
+		name          string
+		expiring      bool // The token is still valid but due for renewal.
+		aicode        bool // The request needs an exchanged AICode token.
+		tokenStatus   int
+		tokenBody     string
+		requestStatus int // 0 when no request may be sent.
+	}{
+		{"renewal refused, then remembered", true, false, 403, `{"error":"access_denied"}`, 0},
+		{"exchange refused", false, true, 403, `{"error":"access_denied"}`, 0},
+		{"exchange without the scope", false, true, 400, `{"error":"invalid_scope","error_description":"scope not granted"}`, 0},
+		{"request refused", false, false, 0, "", 403},
+		{"request refused, then its renewal", false, false, 403, accountDisabled, 401},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var renewals, requests int
-			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			resetAntigravityAICodeCaches()
+			t.Cleanup(resetAntigravityAICodeCaches)
+			t.Setenv("USE_AICODE", "")
+			var tokenCalls, requests int
+			rt := http.RoundTripper(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				status, body := tc.requestStatus, `{"error":"private provider text"}`
 				if req.URL.Host == "oauth2.googleapis.com" {
-					renewals++
+					tokenCalls++
+					status, body = tc.tokenStatus, tc.tokenBody
 				} else {
 					requests++
 				}
-				return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":"access_denied"}`))}, nil
-			})
-			cfg := &config.Config{}
+				return &http.Response{StatusCode: max(status, 200), Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			}))
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
+			cfg := &config.Config{DisableCooling: true, Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto}}
 			manager := cliproxyauth.NewManager(nil, nil, nil)
 			manager.SetConfig(cfg)
+			manager.SetRetryConfig(0, 0, 0)
 			manager.RegisterExecutor(NewAntigravityExecutor(cfg))
 			auth := newAntigravity401TestAuth("refusal-"+tc.name, "https://ag-refusal.test", "access", "grant-"+tc.name)
 			if tc.expiring {
-				// Still valid, so the credential is selected, but due for renewal.
 				auth.Metadata["expired"] = time.Now().Add(antigravityRequestTokenSafetyWindow / 2).Format(time.RFC3339)
 			}
-			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			registered, errRegister := manager.Register(context.Background(), auth)
+			if errRegister != nil {
 				t.Fatal(errRegister)
 			}
 			registerAntigravityTestModels(t, auth.ID, model)
-			payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
-			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
-			_, errExecute := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: payload}, cliproxyexecutor.Options{
-				SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload,
-			})
-			current, _ := manager.GetByID(auth.ID)
-			if errExecute == nil || current.Failed == 0 || (renewals > 0) != tc.expiring || (requests > 0) == tc.expiring {
-				t.Fatalf("fixture: %v, %d failures, %d renewals, %d requests", errExecute, current.Failed, renewals, requests)
+			if !cliproxyauth.StoreAntigravityModelCatalogFull(ctx, registered, map[string]string{model: "MODEL_GEMINI_25_FLASH"}, nil, nil, nil, nil, &cliproxyauth.AntigravityAICodeCatalogMetadata{
+				UserTier:         "g1-pro-tier",
+				ExperimentFlags:  map[string]bool{cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration: tc.aicode, cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope: tc.aicode},
+				FlagsLoaded:      true,
+				RouteFingerprint: cliproxyauth.AntigravitySnapshotRouteFingerprint(registered, cfg),
+			}) {
+				t.Fatal("fixture catalog was not stored")
 			}
-			if got := current.Refusal(); (got == nil) != tc.expiring {
-				t.Fatalf("refusal = %+v, want none after a failed renewal only", got)
+			payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+			for run := int64(1); run <= 2; run++ {
+				_, errExecute := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: payload}, cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload,
+				})
+				current, _ := manager.GetByID(auth.ID)
+				t.Logf("run %d: %v; %d failures, %d token calls, %d requests, refusal %+v", run, errExecute, current.Failed, tokenCalls, requests, current.Refusal())
+				if errExecute == nil || current.Failed != run || (requests > 0) != (tc.requestStatus > 0) || (tokenCalls > 0) != (tc.tokenStatus > 0) {
+					t.Fatalf("fixture did not take the path it names")
+				}
+				if got := current.Refusal(); (got != nil) != (tc.requestStatus > 0) {
+					t.Fatalf("refusal = %+v, want one only for a refused request", got)
+				}
 			}
 		})
 	}

@@ -578,3 +578,35 @@ func TestCredentialRefusalLeavesSDKCooldownRecordsAlone(t *testing.T) {
 		t.Fatalf("a refusal alone became a cooldown: %+v", records)
 	}
 }
+
+type unsentTestError struct{ error }
+
+func (e unsentTestError) Unwrap() error { return e.error }
+func (unsentTestError) IsUnsent() bool  { return true }
+
+// An executor may report through the stream that it never sent the request.
+func TestCredentialRefusalIgnoresUnsentStream(t *testing.T) {
+	for _, unsent := range []bool{true, false} {
+		failure := error(refusalError(403))
+		if unsent {
+			failure = unsentTestError{failure}
+		}
+		executor := &claudeCancellationTestExecutor{streamFn: func(context.Context, *Auth) (*cliproxyexecutor.StreamResult, error) {
+			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+			chunks <- cliproxyexecutor.StreamChunk{Err: failure}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		}}
+		manager, auth, model := newClaudeCancellationTestManager(t, executor, nil)
+		result, errStream := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+		if errStream == nil {
+			// The failure of the first chunk is delivered through the stream.
+			for range result.Chunks {
+			}
+		}
+		current, _ := manager.GetByID(auth.ID)
+		if got := current.Refusal(); current.Failed != 1 || (got == nil) != unsent {
+			t.Fatalf("unsent %t: %d failures, refusal %+v", unsent, current.Failed, got)
+		}
+	}
+}
