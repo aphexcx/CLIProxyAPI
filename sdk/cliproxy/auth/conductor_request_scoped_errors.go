@@ -635,10 +635,18 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
 }
 
+// isUnsentError reports an executor's failure from before the request was sent:
+// executors may renew a token while they build the request.
+func isUnsentError(err error) bool {
+	var unsent interface{ IsUnsent() bool }
+	return errors.As(err, &unsent) && unsent.IsUnsent()
+}
+
 func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {
 	if result == nil || result.Error == nil {
 		return
 	}
+	result.unsent = result.unsent || isUnsentError(err)
 	provider := result.Provider
 	if strings.TrimSpace(provider) == "" {
 		provider = attemptProviderFromError(err)
