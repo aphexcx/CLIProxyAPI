@@ -413,6 +413,10 @@ func TestStartOAuthV8TargetHiddenByTheListIsNotFound(t *testing.T) {
 	if names := f.listedNames(t); len(names) != 0 {
 		t.Fatalf("the list shows %v, want the seat hidden", names)
 	}
+	// The provider checks come first.
+	if rec := f.do(http.MethodPost, "/v8/management/oauth/auth-url", `{"provider":"codex","auth_index":"`+f.index+`"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("start with another provider = %d %s, want 400", rec.Code, rec.Body.String())
+	}
 	for _, body := range []string{`{"auth_index":"` + f.index + `"}`, `{"provider":"claude","name":"` + refusalSeatFile + `"}`} {
 		rec := f.do(http.MethodPost, "/v8/management/oauth/auth-url", body)
 		if rec.Code != http.StatusNotFound || rec.Body.String() != `{"error":"auth file not found"}` {
@@ -470,6 +474,9 @@ func TestTargetedOAuthMismatchCauseAndMaskedAddress(t *testing.T) {
 		"a space within the first two":           {nil, "a bc@y.test", "uuid-b", "org-b", "account", ""},
 		"a domain outside the form":              {nil, "other@ÿ.test", "uuid-b", "org-b", "account", ""},
 		"no domain":                              {nil, "other@", "uuid-b", "org-b", "account", ""},
+		"a control character within the first":   {nil, "a\x07bc@y.test", "uuid-b", "org-b", "account", ""},
+		"a format character within the first":    {nil, "a\u200bbc@y.test", "uuid-b", "org-b", "account", ""},
+		"the longest value that fits":            {nil, "other@" + strings.Repeat("a", 248), "uuid-b", "org-b", "account", "ot***@" + strings.Repeat("a", 248)},
 		"a domain that makes the value too long": {nil, "other@" + strings.Repeat("a", 249), "uuid-b", "org-b", "account", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -541,7 +548,7 @@ func TestTargetedOAuthMismatchCauseForOtherProviders(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRefusalFixture(t, nil)
-			tc.target.AuthID, tc.target.FileName = "target.json", "target.json"
+			tc.target.AuthID, tc.target.FileName, tc.target.AuthIndex = "seat@x.test.json", "seat@x.test.json", f.index
 			ok, status := f.commitTargeted(t, tc.target, &coreauth.Auth{
 				ID: "fresh.json", FileName: "fresh.json", Provider: tc.provider, Metadata: tc.meta,
 			})
@@ -549,6 +556,7 @@ func TestTargetedOAuthMismatchCauseForOtherProviders(t *testing.T) {
 				t.Error("the sign-in was accepted")
 			}
 			requireRefusalStatus(t, status, refusalMismatchText, tc.mismatch, tc.signedInAs)
+			f.requireLogNamesIndexOnly(t)
 		})
 	}
 }
