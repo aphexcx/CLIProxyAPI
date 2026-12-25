@@ -419,6 +419,20 @@ func TestStartOAuthV8TargetHiddenByTheListIsNotFound(t *testing.T) {
 			t.Errorf("start %s = %d %s, want 404 auth file not found", body, rec.Code, rec.Body.String())
 		}
 	}
+	for _, provider := range []string{"codex", "antigravity", "kimi", "kimi-ai", "xai", "devin", "copilot", "meta", "google-ultra"} {
+		id := provider + "-hidden.json"
+		if _, errRegister := f.manager.Register(context.Background(), &coreauth.Auth{
+			ID: id, FileName: id, Provider: provider, Status: coreauth.StatusDisabled, Disabled: true,
+			Metadata:   map[string]any{"type": provider, "email": "seat@x.test"},
+			Attributes: map[string]string{coreauth.AttributePath: filepath.Join(f.authDir, id)},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		rec := f.do(http.MethodPost, "/v8/management/oauth/auth-url", `{"name":"`+id+`"}`)
+		if rec.Code != http.StatusNotFound || rec.Body.String() != `{"error":"auth file not found"}` {
+			t.Errorf("start %s = %d %s, want 404 auth file not found", provider, rec.Code, rec.Body.String())
+		}
+	}
 }
 
 func TestTargetedOAuthMismatchCauseAndMaskedAddress(t *testing.T) {

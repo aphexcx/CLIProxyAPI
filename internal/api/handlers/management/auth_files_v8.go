@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 )
@@ -396,7 +397,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		if targetProvider == "" {
 			targetProvider = strings.TrimSpace(effectiveTargetAuth.Provider)
 		}
-		if !isAuthFileListable(targetAuth) {
+		// Plugin sign-ins keep their own rules for a target.
+		if _, builtin := sdkAuth.LookupOAuthProvider(provider); builtin && !isAuthFileListable(targetAuth) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
 			return
 		}
