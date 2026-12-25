@@ -252,6 +252,54 @@ and a later usage poll may restore a hold if the window remains full.
 `routing.cooldown.save-cooldown-status: true` persists holds across restarts;
 usage observations and ranks are never written to auth files.
 
+### Refused credentials
+
+Every entry of `GET /v8/management/credentials` has a `refusal` field. It is
+`null`, or it states that the provider refuses requests on the account and has
+answered none since:
+
+```json
+{
+  "reason": "forbidden",
+  "http_status": 403,
+  "since": "2026-12-25T07:00:00Z",
+  "models": ["claude-opus-5-6"]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `reason` | The word for the status: `unauthorized` (401), `payment_required` (402) or `forbidden` (403). |
+| `http_status` | The status of the newest refused request. |
+| `since` | When the first refused request failed, in UTC. Later refusals do not move it. |
+| `models` | The models refused since then, each once, sorted, named as in `cooldowns`. Empty when the request named no model. |
+
+- **Set** by the first request the provider answers with 401, 402 or 403. It is not
+  set by a Cloudflare challenge, a model the account cannot use, a request-scoped or
+  transport error, a 401 of an alternate token or one the hub could not classify, a
+  failed token renewal or usage poll, or any other status. A credit-balance error
+  that comes as a 400 does not set it, although `cooldowns` calls it
+  `payment_required`. A 401 the hub reports itself, because the credential holds no
+  token to send, sets it like the provider's.
+- **Changed** by a later refusal with another status: `reason` and `http_status`
+  follow the newest one.
+- **Ended** by a completed answer to a request on the credential, on any model, or by
+  a new sign-in. Token counts, an answer to a request sent before the latest refusal,
+  an automatic renewal, `/routing/cooldown/reset`, disabling the credential and a
+  usage poll do not end it.
+
+This differs from `cooldowns`, which lists running timers only: the cooldown of a
+refused model ends after 30 minutes, the refusal does not. The field reports; it
+never decides whether a credential is used. It carries no provider text.
+
+The refusal is kept in memory, so a restart ends it, unless
+`routing.cooldown.save-cooldown-status: true` saves it with the cooldowns. A restored
+refusal ends like any other. If the credential file was replaced while the server was
+stopped, the restored refusal stands until the next completed answer.
+
+Under a parent hub (CLIProxyAPIHome) the field is `null`, as `cooldowns` is. The v0
+list does not have it.
+
 ### Claude seat reserve
 
 A Claude seat can keep part of its own quota back from the pool. Set

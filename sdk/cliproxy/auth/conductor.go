@@ -109,6 +109,10 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// preparation marks a failure to renew or prepare the credential before the
+	// request was sent. It cools the credential like any other failure, but it
+	// is not the provider's answer to a request.
+	preparation bool
 	// stateOnly applies credential state transitions (such as disabling an auth
 	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
 	// success reconciliation) without counting a second upstream execution or

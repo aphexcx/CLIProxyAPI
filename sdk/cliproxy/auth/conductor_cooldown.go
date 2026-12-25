@@ -680,6 +680,9 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 	}
 	for _, record := range authLevelRecords {
 		authID := strings.TrimSpace(record.AuthID)
+		if !authRefreshedOrReplacedDuringLoad(authID) {
+			m.auths[authID].restoreRefusal(record.Refusal)
+		}
 		if m.restoreCooldownRecordWithOptionsLocked(record, now, authRefreshedOrReplacedDuringLoad(authID)) {
 			if auth := m.auths[authID]; auth != nil {
 				snapshotsByID[auth.ID] = auth.Clone()
@@ -2124,7 +2127,7 @@ func (m *Manager) cooldownStateRecordsSnapshot() []CooldownStateRecord {
 }
 
 func (m *Manager) cooldownStateRecordsForAuthLocked(auth *Auth, now time.Time) []CooldownStateRecord {
-	return CredentialCooldowns(auth, now, m.cooldownDisabledForAuth(auth))
+	return withRefusalRecord(auth, CredentialCooldowns(auth, now, m.cooldownDisabledForAuth(auth)))
 }
 
 func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
@@ -2140,7 +2143,7 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 }
 
 func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
-	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated || !equalFailureObservation(a.NonQuota, b.NonQuota) {
+	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated || !equalFailureObservation(a.NonQuota, b.NonQuota) || !equalRefusal(a.Refusal, b.Refusal) {
 		return false
 	}
 	if a.Provider != b.Provider ||
@@ -3585,6 +3588,7 @@ func applyCredentialResultWithQuotaRules(ctx context.Context, auth *Auth, result
 		}
 		effect.scheduleUnauthorizedRefresh = true
 	}
+	auth.observeRefusal(result, modelKey, now, currentSeq)
 
 	auth.Generation++
 	auth.UpdatedAt = now
