@@ -352,21 +352,31 @@ func TestTargetedOAuthRefusedWithoutManager(t *testing.T) {
 	}
 }
 
-// A runtime-only credential has no file, so none is asked for.
+// A runtime-only credential has no file, so none is asked for: the list's test decides,
+// and it hides one that is disabled.
 func TestTargetedOAuthRuntimeOnlyCredentialNeedsNoFile(t *testing.T) {
-	f := newRefusalFixture(t, nil)
-	const id = "claude-runtime.json"
-	if _, errRegister := f.manager.Register(context.Background(), &coreauth.Auth{
-		ID: id, FileName: id, Provider: "claude", Status: coreauth.StatusActive,
-		Metadata: refusalSeatMeta(), Attributes: map[string]string{"runtime_only": "true"},
-	}); errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	ok, status := f.commitTargeted(t, oauthRecoveryTarget{
-		AuthID: id, FileName: id, Provider: "claude", Email: "seat@x.test", AccountID: "uuid-a", OrganizationID: "org-a",
-	}, refusalSeatRecord())
-	if !ok || status["status"] != "ok" {
-		t.Errorf("saved = %v, status = %v, want the sign-in accepted", ok, status)
+	for name, disabled := range map[string]bool{"listed": false, "hidden": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newRefusalFixture(t, nil)
+			const id = "claude-runtime.json"
+			if _, errRegister := f.manager.Register(context.Background(), &coreauth.Auth{
+				ID: id, FileName: id, Provider: "claude", Status: coreauth.StatusActive, Disabled: disabled,
+				Metadata: refusalSeatMeta(), Attributes: map[string]string{"runtime_only": "true"},
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			ok, status := f.commitTargeted(t, oauthRecoveryTarget{
+				AuthID: id, FileName: id, Provider: "claude", Email: "seat@x.test", AccountID: "uuid-a", OrganizationID: "org-a",
+			}, refusalSeatRecord())
+			if disabled {
+				if ok {
+					t.Error("the sign-in was saved for a credential the list hides")
+				}
+				requireRefusalStatus(t, status, refusalGoneText, "", "")
+			} else if !ok || status["status"] != "ok" {
+				t.Errorf("saved = %v, status = %v, want the sign-in accepted", ok, status)
+			}
+		})
 	}
 }
 

@@ -40,6 +40,7 @@ var ErrSIWCCallbackRequiresV8 = fmt.Errorf("%w: SIWC callbacks require /v8/manag
 
 type oauthRecoveryTarget struct {
 	AuthID           string
+	AuthIndex        string
 	FileName         string
 	Path             string
 	Provider         string
@@ -69,6 +70,8 @@ type oauthSession struct {
 	AdoptedEpoch    uint64
 	AdoptError      string
 	VerifyError     string
+	Mismatch        string
+	SignedInAs      string // Masked; never the whole address.
 	Committing      bool
 	SIWCCommitting  bool
 	Completed       bool
@@ -172,6 +175,11 @@ func (s *oauthSessionStore) RegisterPluginWithProxy(state, provider string, meta
 }
 
 func (s *oauthSessionStore) SetError(state, message string) {
+	s.SetRefusal(state, message, "", "")
+}
+
+// SetRefusal is SetError with why another account was refused and its masked address.
+func (s *oauthSessionStore) SetRefusal(state, message, mismatch, signedInAs string) {
 	state = strings.TrimSpace(state)
 	message = strings.TrimSpace(message)
 	if state == "" {
@@ -191,6 +199,8 @@ func (s *oauthSessionStore) SetError(state, message string) {
 		return
 	}
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
+	session.Mismatch = mismatch
+	session.SignedInAs = signedInAs
 	session.ProxyURL = ""
 	session.SIWCCommitting = false
 	session.ExpiresAt = now.Add(s.ttl)

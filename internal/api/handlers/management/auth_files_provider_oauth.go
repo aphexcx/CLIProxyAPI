@@ -592,13 +592,13 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if isTargeted {
 		if strings.TrimSpace(target.Provider) != "" && strings.TrimSpace(record.Provider) != "" &&
 			!h.oauthTargetProviderMatches(target.Provider, record.Provider) {
-			SetOAuthSessionError(state, "Authenticated account does not match target credential")
-			log.Warnf("%s OAuth recovery rejected for %s: provider %s does not match target provider %s", record.Provider, target.AuthID, record.Provider, target.Provider)
+			log.Warnf("%s OAuth recovery rejected for %s: provider %s does not match target provider %s", record.Provider, target.AuthIndex, record.Provider, target.Provider)
+			refuseOAuthTargetMismatch(state, target, record)
 			return "", false
 		}
 		if !applyOAuthRecoveryTargetToRecord(target, record) {
-			SetOAuthSessionError(state, "Authenticated account does not match target credential")
-			log.Warnf("%s OAuth recovery rejected for %s: authenticated account does not match target credential", record.Provider, target.AuthID)
+			log.Warnf("%s OAuth recovery rejected for %s: authenticated account does not match target credential", record.Provider, target.AuthIndex)
+			refuseOAuthTargetMismatch(state, target, record)
 			return "", false
 		}
 		ctx = withTargetedOAuthSave(ctx)
@@ -619,7 +619,12 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if errGuard := claimOAuthSessionCommit(state, sessionProvider); errGuard != nil {
 		return "", false
 	}
-	savedPath, errSave := h.saveTokenRecord(ctx, record)
+	savedPath, errSave := h.saveTokenRecordForTarget(ctx, target, record)
+	if errors.Is(errSave, errOAuthTargetGone) {
+		log.Warnf("%s OAuth recovery rejected for %s: target credential no longer exists", record.Provider, target.AuthIndex)
+		FailOAuthSessionCommit(state, oauthTargetGoneMessage)
+		return "", false
+	}
 	if !alwaysTrackOutcome && !isTargeted {
 		if errSave != nil {
 			log.Errorf("%s: %v", failSaveMessage, errSave)
@@ -1481,7 +1486,14 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if session.Status != "" {
-		c.JSON(http.StatusOK, gin.H{"status": "error", "error": session.Status})
+		resp := gin.H{"status": "error", "error": session.Status}
+		if session.Mismatch != "" {
+			resp["mismatch"] = session.Mismatch
+		}
+		if session.SignedInAs != "" {
+			resp["signed_in_as"] = session.SignedInAs
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 	if session.Committing || session.SIWCCommitting {

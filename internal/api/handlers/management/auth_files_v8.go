@@ -396,8 +396,13 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		if targetProvider == "" {
 			targetProvider = strings.TrimSpace(effectiveTargetAuth.Provider)
 		}
+		if !isAuthFileListable(targetAuth) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+			return
+		}
 		c.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{
 			AuthID:           targetAuth.ID,
+			AuthIndex:        lockedAuthIndex(targetAuth),
 			FileName:         targetFileName,
 			Path:             targetPath,
 			Provider:         targetProvider,
