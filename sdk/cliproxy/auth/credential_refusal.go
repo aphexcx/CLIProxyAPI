@@ -55,7 +55,7 @@ func refusalReason(status int) string {
 // rather than one request, one model, the network path or a call the hub never sent.
 func isAccountRefusal(result Result) bool {
 	err := result.Error
-	return !result.Success && !result.preparation && refusalReason(statusCodeFromResult(err)) != "" &&
+	return !result.Success && refusalReason(statusCodeFromResult(err)) != "" && !result.unsent &&
 		err.Code != ErrorCodeAntigravityAICodeScopeMissing &&
 		!shouldSkipCredentialCooldown(err) &&
 		!isModelSupportResultError(err) &&
@@ -118,9 +118,16 @@ func withRefusalRecord(auth *Auth, records []CooldownStateRecord) []CooldownStat
 	})
 }
 
+// isRefusalOnly reports a record without a cooldown. Its time only orders saves:
+// it moves with every change of the credential and says nothing about the refusal.
+func (r CooldownStateRecord) isRefusalOnly() bool {
+	return r.Refusal != nil && r.NextRetryAfter.IsZero()
+}
+
 // restoreRefusal takes over a saved refusal. Once this process has recorded a
 // request on the credential, its own knowledge is newer than any saved state.
-func (a *Auth) restoreRefusal(saved *CredentialRefusal) {
+func (a *Auth) restoreRefusal(record CooldownStateRecord) {
+	saved := record.Refusal
 	if a == nil || saved == nil || a.refusal != nil || a.Success > 0 || a.Failed > 0 {
 		return
 	}
@@ -131,6 +138,9 @@ func (a *Auth) restoreRefusal(saved *CredentialRefusal) {
 	models := append([]string{}, saved.Models...)
 	slices.Sort(models)
 	a.refusal = &CredentialRefusal{Reason: reason, HTTPStatus: saved.HTTPStatus, Since: saved.Since.UTC(), Models: models}
+	// A store may refuse to replace or delete a record with an older one, and the
+	// saved time can be ahead of the credential's own after a restart.
+	a.UpdatedAt = laterTime(a.UpdatedAt, record.UpdatedAt)
 }
 
 func equalRefusal(a, b *CredentialRefusal) bool {

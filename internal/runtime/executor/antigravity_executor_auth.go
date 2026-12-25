@@ -1385,6 +1385,7 @@ func newAntigravityOAuthStatusErr(statusCode int, headers http.Header, body []by
 	sErr := statusErr{
 		code:             statusCode,
 		credentialScoped: true,
+		unsent:           true,
 	}
 	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusRequestTimeout || statusCode == http.StatusServiceUnavailable {
 		sErr.retryAfter = antigravity.ParseRetryAfterHeaders(headers, antigravityNow())

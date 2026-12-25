@@ -161,7 +161,7 @@ func TestCredentialRefusalExclusions(t *testing.T) {
 		{"alternate token 401", Result{Error: &Error{HTTPStatus: 401, Code: ErrorCodeAlternateTokenUnauthorized, Message: "unauthorized"}}},
 		{"unclassified 401", Result{Error: &Error{HTTPStatus: 401, Code: ErrorCodeUnclassifiedUnauthorized, Message: "unauthorized"}}},
 		{"refusal the hub makes before sending", Result{Error: &Error{HTTPStatus: 403, Code: ErrorCodeAntigravityAICodeScopeMissing, Message: "scope missing"}}},
-		{"failure before the request was sent", Result{preparation: true, Error: refusalError(401)}},
+		{"failure before the request was sent", Result{unsent: true, Error: refusalError(401)}},
 		{"credit balance as a 400", Result{Error: &Error{HTTPStatus: 400, Message: `{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}`}}},
 		{"400", Result{Error: refusalError(400)}},
 		{"404", Result{Error: refusalError(404)}},
@@ -501,6 +501,28 @@ func TestCredentialRefusalSavedWithCooldowns(t *testing.T) {
 			requireNoRefusal(t, refusalSeatState(t, restarted))
 			requireNoRefusal(t, refusalSeatState(t, newStoredRefusalManager(t, store, refusalSeat())))
 		})
+	}
+}
+
+// A refusal has no end time, so results that leave it alone must not save it again.
+func TestCredentialRefusalIsSavedOnlyWhenItChanges(t *testing.T) {
+	store := &recordingCooldownStateStore{}
+	manager := newStoredRefusalManager(t, store, refusalSeat())
+	manager.SetConfig(&config.Config{DisableCooling: true})
+	refuseSeat(t, manager, refusalModel, 403)
+	saved := store.saveCount.Load()
+	if saved == 0 {
+		t.Fatal("the refusal was not saved")
+	}
+	for range 3 {
+		manager.MarkResult(context.Background(), Result{AuthID: "seat", Provider: "claude", Model: refusalModel, Success: true, SkipQuotaObservation: true, ExecutionSeq: manager.NextExecutionSeq()})
+	}
+	if got := store.saveCount.Load(); got != saved {
+		t.Fatalf("token counts saved the unchanged refusal %d more times", got-saved)
+	}
+	refuseSeat(t, manager, refusalOtherModel, 403)
+	if got := store.saveCount.Load(); got != saved+1 {
+		t.Fatalf("a second refused model saved %d times, want 1", got-saved)
 	}
 }
 

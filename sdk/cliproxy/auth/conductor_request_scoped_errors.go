@@ -639,6 +639,11 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 	if result == nil || result.Error == nil {
 		return
 	}
+	// Executors may renew a token while they build the request.
+	var unsent interface{ IsUnsent() bool }
+	if errors.As(err, &unsent) && unsent.IsUnsent() {
+		result.unsent = true
+	}
 	provider := result.Provider
 	if strings.TrimSpace(provider) == "" {
 		provider = attemptProviderFromError(err)

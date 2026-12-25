@@ -681,7 +681,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 	for _, record := range authLevelRecords {
 		authID := strings.TrimSpace(record.AuthID)
 		if !authRefreshedOrReplacedDuringLoad(authID) {
-			m.auths[authID].restoreRefusal(record.Refusal)
+			m.auths[authID].restoreRefusal(record)
 		}
 		if m.restoreCooldownRecordWithOptionsLocked(record, now, authRefreshedOrReplacedDuringLoad(authID)) {
 			if auth := m.auths[authID]; auth != nil {
@@ -2153,7 +2153,7 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		a.Status != b.Status ||
 		a.Reason != b.Reason ||
 		!a.NextRetryAfter.Equal(b.NextRetryAfter) ||
-		!a.UpdatedAt.Equal(b.UpdatedAt) ||
+		(!a.UpdatedAt.Equal(b.UpdatedAt) && !(a.isRefusalOnly() && b.isRefusalOnly())) ||
 		!cooldownQuotaEqual(a.Quota, b.Quota) {
 		return false
 	}
