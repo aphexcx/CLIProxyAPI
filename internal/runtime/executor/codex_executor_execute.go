@@ -341,12 +341,20 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	data, errRead := io.ReadAll(httpResp.Body)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 
-	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	// The stream read whole, read again one event at a time, as the stream executor reads it: a read that broke
+	// meets the reader where the stream had it.
+	events := helps.NewCodexSSEScanner(ctx, helps.CodexBufferedSSEReader(data, errRead), len(data)+1)
+	var eventName helps.CodexSSEEventName
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
 	for events.Scan() {
 		line := events.Bytes()
+		if eventName.Observe(line) {
+			// An event named an error has ended (no data, or data that is no failure the executor reads).
+			err = newCodexErrorEventNameStreamError()
+			return resp, err
+		}
 		if !bytes.HasPrefix(line, dataTag) {
 			continue
 		}
@@ -373,6 +381,11 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			}
 			return resp, err
 		}
+		if eventName.IsError() {
+			// The event is named an error: whatever its data says (a terminal included), it is an error.
+			err = newCodexErrorEventNameStreamError()
+			return resp, err
+		}
 
 		if eventType == "response.output_item.done" {
 			itemResult := ojson.GetBytesNoCopy(eventData, "item")
@@ -390,6 +403,12 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 
 		if eventType != "response.completed" && eventType != "response.incomplete" {
 			continue
+		}
+		// The terminal's whole event is read before anything commits it: the response, its usage, image tool usage
+		// or the reasoning replay cache.
+		if errTail := codexTerminalEventTailErr(events, &eventName); errTail != nil {
+			err = errTail
+			return resp, err
 		}
 
 		if helps.IsCodexTerminalEmptyIncomplete(eventData, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {

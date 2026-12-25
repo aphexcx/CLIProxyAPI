@@ -28,7 +28,8 @@ RUN set -eu; \
 FROM ${DEBIAN_IMAGE}
 # python3-yaml parses every config the entrypoint writes before it is used;
 # python3-aiohttp runs the door and python3-cryptography opens its sealed
-# enrollment; curl is the admin road inside the machine (README.md).
+# enrollment; curl is for a hand check inside the machine (the admin road is
+# hubadmin.py, which never puts the secret on a command line; README.md).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml python3-aiohttp \
       python3-cryptography tzdata \

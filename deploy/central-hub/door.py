@@ -9,7 +9,9 @@ and ends an answer whose stream carries an error, a name its data does not
 bear out, the outside endpoint's address or key, or no terminal event with
 one fixed error event. It never passes a management path, a sign-in callback
 or any other route. It also serves the one-time enrollment page (/enter)
-while an invitation is open (hubadmin.py invite).
+while an invitation is open (hubadmin.py invite), and runs the egress guard
+on loopback: the outside group's proxy, through which every connection the
+hub makes for it is held to the enrollment's public-address rule.
 
 Every request writes one access line to <data dir>/door-access.log (0600,
 rotated at 5 MB): the time, a route word, the key's label, the door's status,
@@ -19,7 +21,6 @@ holds a key, a header, a body, an address or the raw path.
 
 import asyncio
 import base64
-import hashlib
 import ipaddress
 import json
 import logging
@@ -27,6 +28,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -76,10 +78,20 @@ REASONS = ("model_cooldown", "usage_limit_reached", "usage_not_included", "rate_
            "invalid_request_error", "server_error", "api_error")
 ENDS = ("completed", "cut", "shape", "event", "error-event", "error", "private", "client-gone")
 ENTER_WORDS = ("route-format", "no-invitation", "origin", "expired", "address", "key", "format", "refused-host", "not-public",
-               "not-ready", "busy", "enrolled", "saved-live", "saved-pending", "undecryptable")
-WORDS = frozenset(REASONS + ENDS + ENTER_WORDS + ("cap", "other", "key-unknown", "key-policy", "model", "body"))
+               "not-ready", "busy", "enrolled", "saved-live", "saved-pending", "undecryptable", "granted")
+WORDS = frozenset(REASONS + ENDS + ENTER_WORDS + ("cap", "other", "key-unknown", "key-policy", "model", "body", "logs"))
 LOG_ROTATE = 5_000_000
 INVITE_PROOF = re.compile(r"[A-Za-z0-9_-]{43}")
+# SSE's three line ends.
+LINE_END = re.compile(rb"\r\n|\r|\n")
+# The door's own server: a box that leaves cancels its handler, whose call to the hub then closes, so the hub
+# cancels the endpoint's call (no timeout needed, none set).
+SERVER_OPTIONS = {"handler_cancellation": True}
+# The egress guard: the one request it takes, and the one port it connects to.
+CONNECT = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):([0-9]{1,5}) HTTP/1\.[01]")
+HTTPS_PORT = 443
+# The NAT64 prefixes (well-known and local-use) and IPv4-translated IPv6: never a public address of their own.
+NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0:0:0/96"))
 
 
 def fail(status, message="Request refused", headers=None):
@@ -114,37 +126,44 @@ class Settings:
         self.refused_domains = refused
         self.config_path = os.path.join(self.data_dir, "config.yaml")
         self.access_log = os.path.join(self.data_dir, "door-access.log")
+        self.egress_port = hubconfig.egress_port(env)
+        # For the door proof alone (its stand-in endpoint runs on loopback): names the egress guard lets reach a
+        # loopback address, still on port 443 only, where nothing of this machine listens.
+        self.egress_loopback_hosts = frozenset(
+            h.strip().lower() for h in env.get("CENTRAL_HUB_EGRESS_LOOPBACK_HOSTS", "").split(",") if h.strip())
 
 
 class Cached:
-    """A file read again only when its identity, size or time changes."""
+    """A file read again only when its identity, size or time changes. get() may wait on the file's lock: call it
+    off the event loop (asyncio.to_thread)."""
 
     def __init__(self, path, load):
         self.path, self.load, self.stamp, self.value = path, load, None, None
+        self.guard = threading.Lock()
 
     def get(self):
-        try:
-            info = os.stat(self.path)
-            stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
-        except FileNotFoundError:
-            stamp = None
-        if stamp != self.stamp or self.value is None:
-            self.value = self.load(self.path) if stamp else self.load(None)
-            self.stamp = stamp
-        return self.value
+        with self.guard:
+            try:
+                info = os.stat(self.path)
+                stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+            except FileNotFoundError:
+                stamp = None
+            if stamp != self.stamp or self.value is None:
+                self.value = self.load(self.path) if stamp else self.load(None)
+                self.stamp = stamp
+            return self.value
 
 
 def load_hub_config(path):
+    """The hub's saved config, read under the hub's own file lock (never half of an in-place write) and parsed as
+    the hub parses it (a key named twice is refused, never read as its last spelling)."""
     if path is None:
         return {}
-    with open(path, encoding="utf-8") as handle:
-        doc = yaml_load(handle.read())
-    return doc if isinstance(doc, dict) else {}
-
-
-def yaml_load(text):
-    loader = getattr(hubconfig.yaml, "CSafeLoader", hubconfig.yaml.SafeLoader)
-    return hubconfig.yaml.load(text, Loader=loader)
+    try:
+        text = hubconfig.read_shared(path)
+    except FileNotFoundError:
+        return {}
+    return hubconfig.parse(text, "the hub's saved config")
 
 
 def admit(doc, token):
@@ -162,7 +181,8 @@ def admit(doc, token):
     if not isinstance(label, str) or not LABEL.fullmatch(label) or not isinstance(groups, list) or not groups:
         return None, 403, "key-policy"
     for group in groups:
-        if not isinstance(group, str) or not hubconfig.cap_set(caps.get(group.strip().lower())):
+        # A cap on every model of the group: one on some models only leaves the others uncapped at the hub.
+        if not isinstance(group, str) or not hubconfig.cap_covers_every_model(caps.get(group.strip().lower())):
             return None, 403, "key-policy"
     return label, 200, None
 
@@ -172,50 +192,63 @@ def outside_route(doc, record, env_prefix, target, path):
 
     What is outside is read from the saved config's outside groups (api-keys, the block boot owns), as the hub
     matches names (prefixes in any case), with the environment's prefix added: a changed setting never turns the
-    saved group into an ordinary destination. An outside model passes only on the native route of both the
-    enrollment's format and every saved outside group's provider.
+    saved group into an ordinary destination. A key's own prefix or model list counts as its group's. A group with
+    no model list serves the hub's own catalog for its provider, which the door cannot list: without
+    force-model-prefix, every unprefixed name may reach it, so every unprefixed name is an outside model. An outside
+    model passes only on the native route of both the enrollment's format and every saved outside group's provider.
     """
     owned = doc.get("api-keys") if isinstance(doc.get("api-keys"), dict) else {}
-    prefixes, models, routes, unprefixed = {env_prefix.lower()}, set(), set(), False
+    prefixes, models, routes, unprefixed, implicit = {env_prefix.lower()}, set(), set(), False, False
     for provider, groups in owned.items():
         for group in groups if isinstance(groups, list) else []:
             if not isinstance(group, dict):
                 continue
             routes.add(PROVIDER_ROUTE.get(provider))
-            prefix = group.get("prefix")
-            if isinstance(prefix, str) and prefix.strip().strip("/"):
-                prefixes.add(prefix.strip().strip("/").lower())
-            else:
-                unprefixed = True
-            for model in group.get("models") or []:
-                for field in ("name", "alias"):
-                    if isinstance(model, dict) and isinstance(model.get(field), str):
-                        models.add(model[field].strip().lower())
+            if not group.get("models"):
+                implicit = True
+            keys = [k for k in (group.get("keys") or []) + (group.get("api-key-entries") or []) if isinstance(k, dict)]
+            for entry in [group] + keys:
+                prefix = entry.get("prefix")
+                if isinstance(prefix, str) and prefix.strip().strip("/"):
+                    prefixes.add(prefix.strip().strip("/").lower())
+                elif entry is group:
+                    unprefixed = True
+                if entry is not group and "models" in entry and not entry["models"]:
+                    implicit = True
+                for model in entry.get("models") or []:
+                    for field in ("name", "alias"):
+                        if isinstance(model, dict) and isinstance(model.get(field), str):
+                            models.add(model[field].strip().lower())
     head, _, base = target.rpartition("/")
     routing = doc.get("routing") if isinstance(doc.get("routing"), dict) else {}
+    forced = routing.get("force-model-prefix") is True
     if head:
         outside = head.lower() in prefixes
+    elif implicit and (unprefixed or not forced):
+        outside = True
     else:
         # Unprefixed names reach a prefixed group only without force-model-prefix.
-        outside = base.lower() in models and (unprefixed or routing.get("force-model-prefix") is not True)
+        outside = base.lower() in models and (unprefixed or not forced)
     if not outside:
         return True
     return record is not None and NATIVE_ROUTE[record["shape"]] == path and routes <= {path}
 
 
 def private_strings(doc, record):
-    """The outside endpoints' addresses, hosts and keys: none of them may leave in an answer."""
+    """The outside endpoints' hosts and keys: none of them may leave in an answer. An address stands as its host
+    (the address cannot leave without it); only an address with no host to read stands whole. Its scheme is no part
+    of it: an answer that ends "https" or "HTTP" never looks like the start of one."""
     lowered, exact = set(), set()
 
     def add_base(base):
         if isinstance(base, str) and base.strip():
-            lowered.add(base.strip().rstrip("/").lower())
             try:
                 host = urlsplit(base.strip()).hostname
             except ValueError:
                 host = None
-            if host:
-                lowered.add(host.lower().rstrip("."))
+            text = (host.lower().rstrip(".") if host else "") or base.strip().rstrip("/").lower()
+            if text:
+                lowered.add(text)
 
     def add_key(key):
         if isinstance(key, str) and len(key.strip()) >= 8:
@@ -287,20 +320,25 @@ def classify(body):
 
 
 class Lines:
-    """Splits the hub's stream into lines of at most MAX_LINE bytes."""
+    """Splits the hub's stream into lines at SSE's line ends (CR LF, LF or a bare CR; a CR LF may come in two
+    reads), each at most MAX_LINE bytes. A line comes without its end."""
 
     def __init__(self):
-        self.parts, self.size = [], 0
+        self.parts, self.size, self.cr = [], 0, False
 
     def feed(self, chunk):
         out, start = [], 0
+        if self.cr and chunk[:1] == b"\n":
+            start = 1  # the LF of a CR LF whose CR ended the last read
+        self.cr = False
         while True:
-            i = chunk.find(b"\n", start)
-            if i < 0:
+            match = LINE_END.search(chunk, start)
+            if not match:
                 break
-            self.parts.append(chunk[start:i])
+            self.parts.append(chunk[start:match.start()])
             out.append(b"".join(self.parts))
-            self.parts, self.size, start = [], 0, i + 1
+            self.parts, self.size, start = [], 0, match.end()
+            self.cr = match.group() == b"\r" and start == len(chunk)
         rest = chunk[start:]
         if rest:
             self.parts.append(rest)
@@ -317,21 +355,189 @@ class Lines:
         return [rest] if rest else []
 
 
+# ---- the channels a box's client joins text in (Relay.watch) -----------------------------------
+# A channel is (scope, field): the scope is the event's own position (a Messages block's index; a Responses item's
+# output index, or its id, then a part's content or summary index; a Chat choice's index), and the field is the
+# member a client joins in it. A delta extends a channel; a start member (a block, part or item as it is added)
+# begins one; an end (a block's stop, a done event, a choice's finish reason) retires every channel of its scope.
+MESSAGES_STARTS = ("text", "thinking", "signature")
+# Each Responses delta event's field, as the part or item it extends names it; any other delta is a field of its own.
+RESPONSES_FIELDS = {
+    "response.output_text.delta": "text", "response.refusal.delta": "refusal",
+    "response.reasoning_text.delta": "text", "response.reasoning_summary_text.delta": "text",
+    "response.function_call_arguments.delta": "arguments", "response.mcp_call_arguments.delta": "arguments",
+    "response.custom_tool_call_input.delta": "input", "response.code_interpreter_call_code.delta": "code",
+}
+RESPONSES_STARTS = tuple(sorted(set(RESPONSES_FIELDS.values())))
+# Chat members a client copies rather than joins (the generic accumulators join every other string of a delta).
+CHAT_COPIED = ("role", "type")
+# What each channel costs of the bound on what the door keeps across channels, beside the text it keeps.
+CHANNEL_COST = 64
+
+
+def position(value):
+    """An index as a client uses it (a whole number, or digits), else None: one key for every unreadable index."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return None
+
+
+def members(scope, node, fields):
+    """((scope, field), text, True) for each start member of node a delta may extend."""
+    if isinstance(node, dict):
+        for field in fields:
+            if isinstance(node.get(field), str):
+                yield (scope, field), node[field], True
+
+
+def strings(node, path=()):
+    """(path, text) for each string under node; a list's member stands at its own "index" (never at its list
+    position), and one without an index at None."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from strings(value, path + (key,))
+    elif isinstance(node, list):
+        for value in node:
+            yield from strings(value, path + (position(value.get("index")) if isinstance(value, dict) else None,))
+    elif isinstance(node, str):
+        yield path, node
+
+
+def response_bases(obj):
+    """A Responses event's item scopes: its output index, and its item's id when it names one."""
+    bases = [("o", position(obj.get("output_index")))]
+    item = obj.get("item_id")
+    if not isinstance(item, str) and isinstance(obj.get("item"), dict):
+        item = obj["item"].get("id")
+    if isinstance(item, str) and item:
+        bases.append(("i", item))
+    return bases
+
+
+def response_part(obj):
+    """A Responses event's part within its item: a content or a summary index, or none."""
+    if "content_index" in obj:
+        return ("c", position(obj["content_index"]))
+    if "summary_index" in obj:
+        return ("s", position(obj["summary_index"]))
+    return ()
+
+
+def item_texts(bases, item):
+    """The start members of a Responses item as it is added, and of each part it already holds."""
+    if not isinstance(item, dict):
+        return
+    for base in bases:
+        yield from members(base, item, RESPONSES_STARTS)
+        for name, letter in (("content", "c"), ("summary", "s")):
+            parts = item.get(name)
+            for i, part in enumerate(parts if isinstance(parts, list) else []):
+                yield from members(base + (letter, i), part, RESPONSES_STARTS)
+
+
+def messages_texts(kind, obj):
+    if kind == "message_start":
+        message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        blocks = message.get("content")
+        for i, block in enumerate(blocks if isinstance(blocks, list) else []):
+            yield from members(("b", i), block, MESSAGES_STARTS)
+    elif kind == "content_block_start":
+        yield from members(("b", position(obj.get("index"))), obj.get("content_block"), MESSAGES_STARTS)
+    elif kind == "content_block_delta" and isinstance(obj.get("delta"), dict):
+        for field, text in obj["delta"].items():
+            if field != "type" and isinstance(text, str):
+                yield (("b", position(obj.get("index"))), field), text, False
+
+
+def responses_texts(kind, obj):
+    if kind in ("response.created", "response.in_progress"):
+        response = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+        items = response.get("output")
+        for i, item in enumerate(items if isinstance(items, list) else []):
+            ids = [("i", item["id"])] if isinstance(item, dict) and isinstance(item.get("id"), str) else []
+            yield from item_texts([("o", i)] + ids, item)
+    elif kind == "response.output_item.added":
+        yield from item_texts(response_bases(obj), obj.get("item"))
+    elif kind in ("response.content_part.added", "response.reasoning_summary_part.added"):
+        for base in response_bases(obj):
+            yield from members(base + response_part(obj), obj.get("part"), RESPONSES_STARTS)
+    elif isinstance(kind, str) and kind.endswith(".delta"):
+        for base in response_bases(obj):
+            scope = base + response_part(obj)
+            if isinstance(obj.get("delta"), str):
+                yield (scope, RESPONSES_FIELDS.get(kind, kind)), obj["delta"], False
+            else:
+                for path, text in strings(obj.get("delta")):
+                    yield (scope, (kind,) + path), text, False
+
+
+def chat_texts(obj):
+    for choice in obj.get("choices") if isinstance(obj.get("choices"), list) else []:
+        if isinstance(choice, dict):
+            for path, text in strings(choice.get("delta")):
+                if not path or path[-1] not in CHAT_COPIED:
+                    yield (("c", position(choice.get("index"))), path), text, False
+
+
+def ends(route, kind, obj):
+    """The scopes this event ends: a Messages block's stop, a Responses done event (its part, or its whole item), a
+    Chat choice's finish reason."""
+    if route == "/v1/messages":
+        if kind == "content_block_stop":
+            yield ("b", position(obj.get("index")))
+    elif route == "/v1/responses":
+        if isinstance(kind, str) and kind.endswith(".done"):
+            for base in response_bases(obj):
+                yield base + response_part(obj)
+    else:
+        for choice in obj.get("choices") if isinstance(obj.get("choices"), list) else []:
+            if isinstance(choice, dict) and choice.get("finish_reason") not in (None, ""):
+                yield ("c", position(choice.get("index")))
+
+
+def begins(text, secret):
+    """True when text ends with the start of secret: at least min(4, half of it) characters, short of all of it."""
+    least = min(4, max(1, len(secret) // 2))
+    i = text.find(secret[0], max(0, len(text) - len(secret) + 1))
+    while 0 <= i <= len(text) - least:
+        if secret.startswith(text[i:]):
+            return True
+        i = text.find(secret[0], i + 1)
+    return False
+
+
 class Relay:
-    """One answer stream, read one complete event at a time: every line up to the blank line that ends it is
+    """One answer stream, read one complete event at a time: every line up to the empty line that ends it is
     checked before any of it is forwarded, so a name or a field that comes last still counts. Each event is
     rebuilt; an error event, a name the data does not bear out (or, on /v1/messages, one the Messages stream does
-    not document), an error in the data (check), a private string, or an end with no terminal event ends the
-    answer with the one fixed error event (cp-tbnf F2(a))."""
+    not document), an error in the data (check), a private string, a [DONE] anywhere but on Chat (where it must
+    follow a finish reason), or an end with no terminal event ends the answer with the one fixed error event
+    (cp-tbnf F2(a)).
+
+    A private string can come in pieces for the box to join. The door follows the text the way a client joins it,
+    by channel (each event's own position and the member joined there; see "the channels" above), from a block's,
+    part's or item's start member to its last delta. An open channel whose text ends with the start of a private
+    string holds back that event and every one after it, until the next piece shows it is not one (they pass
+    together) or is (the answer ends, and none of them passes). A channel that has ended (its block's stop, its
+    done event, its choice's finish reason) never holds anything back. What the door keeps across channels is
+    bounded: past MAX_LINE (each channel counted at CHANNEL_COST beside its text), the answer ends."""
 
     def __init__(self, route, private):
         self.route, self.private = route, private
-        self.names, self.data, self.size, self.done = [], [], 0, False
+        self.names, self.data, self.size, self.done, self.finished = [], [], 0, False, False
+        # channel -> the last self.keep characters of its joined text: the open ones, and the ones that have ended.
+        self.open, self.ended, self.kept, self.held, self.held_size = {}, {}, 0, [], 0
+        self.keep = max((len(s) for group in private for s in group), default=1) - 1
 
-    def feed(self, raw):
-        """Take one line; return the rebuilt event when the line ends one, else b""."""
-        line = raw.rstrip(b"\r")
-        if not line.strip():
+    def feed(self, line):
+        """Take one line (its end removed); return what may be forwarded now (b"" while an event is open or held)."""
+        if line == b"":
             return self.dispatch()
         self.size += len(line)
         if self.size > MAX_LINE:
@@ -343,11 +549,28 @@ class Relay:
                 raise Refused("event")
         elif line.startswith(b"data:"):
             self.data.append(line[5:].strip())
-        # Comments, keep-alives, id and retry: nothing passes.
+        # Comments, keep-alives, id and retry, and lines of spaces: nothing passes.
         return b""
 
     def dispatch(self):
-        """Check the event read so far as a whole and return it rebuilt (b"" for an event with no data)."""
+        """Check the event read so far as a whole; return what may be forwarded now."""
+        block, obj = self.rebuild()
+        if not block:
+            return b""
+        if obj is not None and any(self.private):
+            # With no private string there is nothing a channel could join into: nothing to follow.
+            self.watch(obj)
+        self.held.append(block)
+        self.held_size += len(block)
+        if self.pending():
+            if self.held_size > MAX_LINE:
+                raise Refused("shape")
+            return b""
+        out, self.held, self.held_size = b"".join(self.held), [], 0
+        return out
+
+    def rebuild(self):
+        """The event read so far, checked and rebuilt, with its data (None for [DONE]); (b"", None) for none."""
         names, data = self.names, self.data
         self.names, self.data, self.size = [], [], 0
         if any(name in ERROR_EVENTS for name in names):
@@ -358,14 +581,17 @@ class Relay:
         if self.route == "/v1/messages" and name is not None and name not in MESSAGES_EVENTS:
             raise Refused("event")
         if not data:
-            return b""
+            return b"", None
         item = b"\n".join(data)
         if item == b"[DONE]":
-            if name is not None:
+            # Chat's terminal alone, and only after a finish reason: the hub writes [DONE] itself when the
+            # endpoint's stream ends without one, cut or not.
+            if name is not None or self.route != "/v1/chat/completions":
                 raise Refused("event")
-            if self.route == "/v1/chat/completions":
-                self.done = True
-            return b"data: [DONE]\n\n"
+            if not self.finished:
+                raise Refused("cut")
+            self.done = True
+            return b"data: [DONE]\n\n", None
         try:
             obj = json.loads(item)
         except ValueError:
@@ -379,21 +605,77 @@ class Relay:
             raise Refused("event")
         if self.route == "/v1/messages" and kind not in MESSAGES_EVENTS:
             raise Refused("event")
+        if self.route == "/v1/chat/completions":
+            for choice in obj.get("choices") if isinstance(obj.get("choices"), list) else []:
+                if isinstance(choice, dict) and choice.get("finish_reason") not in (None, ""):
+                    self.finished = True
         prefix = b""
         if self.route == "/v1/messages" or (self.route == "/v1/responses" and isinstance(kind, str)
                                             and RESPONSES_EVENT.fullmatch(kind)):
             if kind in COMPLETE[self.route]:
                 self.done = True
             prefix = b"event: " + kind.encode() + b"\n"
-        return prefix + b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n"
+        return prefix + b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n", obj
+
+    def watch(self, obj):
+        """Follow the text of each channel this event extends, then retire the channels it ends."""
+        kind = obj.get("type") if isinstance(obj.get("type"), str) else None
+        if self.route == "/v1/messages":
+            texts = messages_texts(kind, obj)
+        elif self.route == "/v1/responses":
+            texts = responses_texts(kind, obj)
+        else:
+            texts = chat_texts(obj)
+        for channel, text, start in texts:
+            self.join(channel, text, start)
+        for scope in ends(self.route, kind, obj):
+            self.retire(scope)
+
+    def join(self, key, text, start):
+        """Join text to its channel; refuse when the pieces join into a private string."""
+        if not text:
+            return
+        channels = self.ended if key in self.ended else self.open
+        if key not in channels:
+            channels[key] = ""
+            self.kept += CHANNEL_COST
+        elif start and channels[key]:
+            # A second start of text already begun: one client joins what follows to the old text, another to the
+            # new. No stream the formats document does this.
+            raise Refused("event")
+        joined = channels[key] + text
+        if holds_private(joined, self.private):
+            raise Refused("private")
+        tail = joined[-self.keep:] if self.keep > 0 else ""
+        self.kept += len(tail) - len(channels[key])
+        channels[key] = tail
+        if self.kept > MAX_LINE:
+            raise Refused("shape")
+
+    def retire(self, scope):
+        """The channels of scope have ended; they never hold anything back again. The last check of their text is
+        the end event's own (a done event carries the joined text, and check reads it whole). Their text is still
+        followed: a piece joined to it after its end that completes a private string is still refused."""
+        for key in [k for k in self.open if k[0][:len(scope)] == scope]:
+            self.ended[key] = self.open.pop(key)
+
+    def pending(self):
+        """True while an open channel's text ends with the start of a private string."""
+        lowered, exact = self.private
+        for tail in self.open.values():
+            low = tail.lower()
+            if any(begins(low, s) for s in lowered) or any(begins(tail, s) for s in exact):
+                return True
+        return False
 
     def end(self):
-        """The stream has ended: an event it left without its blank line is complete now. Return that event
-        rebuilt (b"" when there is none), or refuse an answer with no terminal event."""
+        """The stream has ended: an event it left without its empty line is complete now. Return what is left to
+        forward (held events included), or refuse an answer with no terminal event."""
         block = self.dispatch()
         if not self.done:
             raise Refused("cut")
-        return block
+        rest, self.held, self.held_size = b"".join(self.held), [], 0
+        return block + rest
 
 
 async def head(stream, limit=65536):
@@ -429,12 +711,16 @@ class Door:
         route = self.s.routes[path]
         token = r.headers.get("Authorization", "")
         token = token[7:] if token.startswith("Bearer ") else ""
-        doc = self.config.get()
+        doc = await asyncio.to_thread(self.config.get)
         label, status, word = admit(doc, token)
         note["label"] = label
         if label is None:
             note["why"] = word
             return fail(status)
+        if not hubconfig.logs_off(doc):
+            # A management change can turn the hub's logs on while it runs: then nothing passes to it.
+            note["why"] = "logs"
+            return fail(503, "Inference unavailable")
         try:
             body = json.loads(await r.read())
         except (ValueError, UnicodeDecodeError):
@@ -448,7 +734,7 @@ class Door:
             note["why"] = "model"
             return fail(400, "Model not served")
         body["model"] = route["models"][model]
-        record = self.record.get()
+        record = await asyncio.to_thread(self.record.get)
         if not outside_route(doc, record, self.s.prefix, body["model"], path):
             note["why"] = "route-format"
             return fail(400, "Model not served on this route")
@@ -559,7 +845,8 @@ class Door:
         if not r.content_length or r.content_length > 16000:
             note["why"] = "body"
             return fail(400)
-        proof = r.headers.get("Authorization", "").removeprefix("Bearer ")
+        proof = r.headers.get("Authorization", "")
+        proof = proof[7:] if proof.startswith("Bearer ") else ""
         if not INVITE_PROOF.fullmatch(proof) or not hubadmin.invitation_valid(self.s.data_dir, proof):
             note["why"] = "expired"
             return fail(410)
@@ -596,6 +883,10 @@ class Door:
         except hubadmin.LockBusy:
             note["why"] = "busy"
             return self.not_saved(503, "busy")
+        except hubadmin.Granted:
+            # A box key still allows an outside group: the operator revokes it first, and opens a new link.
+            note["why"] = "granted"
+            return self.not_saved(503, "not-ready")
         except hubadmin.Expired:
             note["why"] = "expired"
             return fail(410)
@@ -615,7 +906,8 @@ class Door:
     # ---- dispatch -------------------------------------------------------------
 
     async def route(self, r, note):
-        path = r.rel_url.path
+        # The path as sent (an encoded spelling of a route is not that route); the query is dropped, as before.
+        path = r.raw_path.split("?", 1)[0]
         if path == "/healthz" and r.method == "GET":
             note["route"] = "healthz"
             return await self.healthz(r, note)
@@ -674,16 +966,109 @@ class Door:
         return response
 
 
+def global_unicast_ip(ip):
+    """True when ip is a global unicast address by Python's own tables: global, and none of multicast, reserved,
+    unspecified, loopback, link-local or private."""
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified or ip.is_loopback
+                                 or ip.is_link_local or ip.is_private)
+
+
+def global_unicast(address):
+    """True when address (numeric, a zone allowed) is a global unicast one, and so is every IPv4 address it embeds.
+    The NAT64 prefixes and IPv4-translated IPv6 are refused whole: they reach an IPv4 address of a translator's
+    choosing."""
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if ip.version == 6:
+        if any(ip in network for network in NOT_PUBLIC_V6):
+            return False
+        embedded = [ip.ipv4_mapped, ip.sixtofour] + list(ip.teredo or ())
+        if any(v4 is not None and not global_unicast_ip(v4) for v4 in embedded):
+            return False
+    return global_unicast_ip(ip)
+
+
+def resolve_public(host):
+    """The addresses host resolves to when every one of them is a global unicast one, else None. The enrollment's
+    save and the egress guard both judge by it."""
+    try:
+        infos = socket.getaddrinfo(host, HTTPS_PORT, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        if addresses and all(global_unicast(a) for a in addresses):
+            return addresses
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return None
+
+
 def public_only(host):
-    """True when every address the host resolves to is a global one."""
+    """True when every address the host resolves to is a global unicast one."""
+    return resolve_public(host) is not None
+
+
+def resolve_loopback(host):
+    """The addresses host resolves to when every one of them is a loopback one, else None."""
     try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    try:
-        return bool(infos) and all(ipaddress.ip_address(info[4][0]).is_global for info in infos)
-    except ValueError:
-        return False
+        infos = socket.getaddrinfo(host, HTTPS_PORT, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        if addresses and all(ipaddress.ip_address(a.split("%", 1)[0]).is_loopback for a in addresses):
+            return addresses
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return None
+
+
+# ---- the egress guard -----------------------------------------------------------------
+
+async def pipe(reader, writer):
+    while True:
+        data = await reader.read(65536)
+        if not data:
+            return
+        writer.write(data)
+        await writer.drain()
+
+
+async def start_egress(settings, host="127.0.0.1", port=None):
+    """The outside group's proxy (its proxy-url), on loopback: it takes CONNECT to port 443 only, for a name that
+    is not refused and resolves to global addresses only, and connects to an address it checked, so a redirect or
+    a new DNS answer after the enrollment reaches nothing the enrollment could not. Anything else: 403, and no
+    connection. It logs nothing (an address never reaches a log) and sets no timeout."""
+
+    async def handle(reader, writer):
+        upstream = None
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            match = CONNECT.fullmatch(head.split(b"\r\n", 1)[0])
+            target = match.group(1).decode() if match else ""
+            addresses = None
+            if match and int(match.group(2)) == HTTPS_PORT and hubconfig.HOSTNAME.fullmatch(target) and \
+                    not hubconfig.refused_host(target, settings.refused_domains):
+                resolve = resolve_loopback if target.lower() in settings.egress_loopback_hosts else resolve_public
+                addresses = await asyncio.to_thread(resolve, target)
+            for address in addresses or []:
+                try:
+                    upstream = await asyncio.open_connection(address, HTTPS_PORT)
+                    break
+                except OSError:
+                    continue
+            if upstream is None:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+            pipes = [asyncio.ensure_future(pipe(reader, upstream[1])), asyncio.ensure_future(pipe(upstream[0], writer))]
+            await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
+            for task in pipes:
+                task.cancel()
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
+            pass
+        finally:
+            for side in (writer, upstream[1] if upstream else None):
+                if side is not None:
+                    side.close()
+
+    return await asyncio.start_server(handle, host, settings.egress_port if port is None else port)
 
 
 def make_app(settings):
@@ -704,8 +1089,18 @@ def main(env):
         print("central-hub door: refusing to start: %s" % err, flush=True)
         return 1
     host = env.get("CENTRAL_HUB_DOOR_HOST", "0.0.0.0")
-    print("central-hub door: listening on %s:%d, %d route(s)" % (host, port, len(settings.routes)), flush=True)
-    web.run_app(make_app(settings), host=host, port=port, access_log=None, print=None)
+    print("central-hub door: listening on %s:%d, %d route(s); egress guard on 127.0.0.1:%d"
+          % (host, port, len(settings.routes), settings.egress_port), flush=True)
+    app = make_app(settings)
+
+    async def egress(_app):
+        server = await start_egress(settings)
+        yield
+        server.close()
+        await server.wait_closed()
+
+    app.cleanup_ctx.append(egress)
+    web.run_app(app, host=host, port=port, access_log=None, print=None, **SERVER_OPTIONS)
     return 0
 
 

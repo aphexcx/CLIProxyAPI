@@ -220,9 +220,11 @@ refused "door routes that would pass model auto" -e 'CENTRAL_HUB_DOOR_ROUTES={"/
 refused "door routes naming a management path" -e 'CENTRAL_HUB_DOOR_ROUTES={"/v0/management/config":{"models":{"m":"m"}}}'
 # The entrypoint has handed the data dir to the image's user hub, so on a Linux
 # host with rootful Docker this shell's user may not write it: a container that
-# mounts the same dir writes the fixture, as root. A failed write is a FAIL
-# (the refused row then fails too), not the end of the run.
-check "the .env fixture written through a container" written "$(docker run --rm --user 0:0 -v "$work/data:/data" --entrypoint sh "$image" -c 'printf "MANAGEMENT_PASSWORD=x\n" > /data/.env && echo written')"
+# mounts the same dir writes the fixture, as that user (never root, in a folder
+# another user holds), and only as a new file (noclobber: no name planted there
+# is written through). A failed write is a FAIL (the refused row then fails
+# too), not the end of the run.
+check "the .env fixture written through a container" written "$(docker run --rm --user hub -v "$work/data:/data" --entrypoint sh "$image" -c 'set -C; printf "MANAGEMENT_PASSWORD=x\n" > /data/.env && echo written')"
 refused "a .env on the volume"
 
 say "== $checks checks, $fails failed"
