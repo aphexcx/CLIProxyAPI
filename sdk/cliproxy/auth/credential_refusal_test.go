@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -609,4 +610,138 @@ func TestCredentialRefusalIgnoresUnsentStream(t *testing.T) {
 			t.Fatalf("unsent %t: %d failures, refusal %+v", unsent, current.Failed, got)
 		}
 	}
+}
+
+// Binding a new SIWC sign-in is a sign-in as well, and the saved refusal ends with it.
+func TestCredentialRefusalAcrossSIWCBind(t *testing.T) {
+	const model = "gpt-6-astra"
+	for _, tc := range []struct {
+		name, account string
+		timer, ends   bool
+	}{
+		{"timer running", "account", true, true},
+		{"restarted with no timer left", "account", false, true},
+		{"failed bind", "another account", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, seat, path, _ := setupSIWCBinding(t, "auth.json")
+			store := NewFileCooldownStateStore(filepath.Join(t.TempDir(), "state"))
+			manager.SetCooldownStateStore(store)
+			restart := func() (*Manager, *Auth) {
+				t.Helper()
+				restarted := newStoredRefusalManager(t, store, &Auth{ID: seat.ID, Provider: "codex", FileName: seat.FileName, Attributes: map[string]string{"path": path}, Metadata: readBindingDisk(t, path), Status: StatusActive})
+				restarted.SetConfig(&config.Config{AuthDir: filepath.Dir(path)})
+				restored, _ := restarted.GetByID(seat.ID)
+				return restarted, restored
+			}
+			manager.MarkResult(context.Background(), Result{AuthID: seat.ID, Provider: "codex", Model: model, ExecutionSeq: manager.NextExecutionSeq(), Error: refusalError(401)})
+			seat, _ = manager.GetByID(seat.ID)
+			before := seat.Refusal()
+			if before == nil {
+				t.Fatal("no refusal recorded")
+			}
+			if !tc.timer {
+				// Only the refusal is left, so nothing but its end makes the bind save.
+				manager.SetConfig(&config.Config{DisableCooling: true})
+				manager.PersistCooldownStates(context.Background())
+				manager, seat = restart()
+				if len(seat.ModelStates) != 0 || seat.LastError != nil {
+					t.Fatalf("fixture restored %+v, %v", seat.ModelStates, seat.LastError)
+				}
+			}
+			requireRefusal(t, seat, "unauthorized", 401, before.Since, model)
+
+			if _, errBind := manager.BindCodexSIWC(context.Background(), seat.ID, seat.RegistrationEpoch, tc.account, bindingTokens("bound")); (errBind == nil) != tc.ends {
+				t.Fatalf("fixture bind: %v", errBind)
+			}
+			live, _ := manager.GetByID(seat.ID)
+			_, restored := restart()
+			for _, after := range []*Auth{live, restored} {
+				if tc.ends {
+					requireNoRefusal(t, after)
+				} else {
+					requireRefusal(t, after, "unauthorized", 401, before.Since, model)
+				}
+			}
+		})
+	}
+}
+
+// A token that changes while a request is prepared is no sign-in. The same change
+// by an ordinary update is one.
+func TestCredentialRefusalAcrossPreparedTokenChange(t *testing.T) {
+	newToken := func(auth *Auth) { auth.Metadata["access_token"] = "access-2" }
+	for _, tc := range []struct {
+		name         string
+		seat, change func(*Auth)
+	}{
+		{"new token", func(*Auth) {}, newToken},
+		{"new token beside a rejected renewal token", func(auth *Auth) {
+			auth.RequiresSignIn, auth.RejectedRefreshToken = true, "grant-1"
+		}, newToken},
+		{"new API key", func(auth *Auth) {
+			auth.Metadata = nil
+			auth.Attributes = map[string]string{AttributeAPIKey: "key-1", AttributeAuthKind: AuthKindAPIKey}
+		}, func(auth *Auth) { auth.Attributes[AttributeAPIKey] = "key-2" }},
+	} {
+		for _, prepared := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, prepared %t", tc.name, prepared), func(t *testing.T) {
+				seat := refusalSeat()
+				tc.seat(seat)
+				manager := newRefusalManager(t, seat)
+				before := refuseSeat(t, manager, refusalModel, 403)
+				if before == nil {
+					t.Fatal("no refusal recorded")
+				}
+				base := refusalSeatState(t, manager)
+				next := base.Clone()
+				tc.change(next)
+				var errUpdate error
+				if prepared {
+					_, errUpdate = manager.UpdatePreparedAuth(context.Background(), base, next)
+				} else {
+					_, errUpdate = manager.Update(context.Background(), next)
+				}
+				if errUpdate != nil {
+					t.Fatal(errUpdate)
+				}
+				after := refusalSeatState(t, manager)
+				if !secretGrantChanged(base, after) || after.RequiresSignIn != seat.RequiresSignIn {
+					t.Fatal("fixture change did not take the branch under test")
+				}
+				if prepared {
+					requireRefusal(t, after, "forbidden", 403, before.Since, refusalModel)
+				} else {
+					requireNoRefusal(t, after)
+				}
+			})
+		}
+	}
+}
+
+func TestCredentialRefusalThroughPreparation(t *testing.T) {
+	executor := &claudeCancellationTestExecutor{
+		prepareFn: func(_ context.Context, auth *Auth) (*Auth, error) {
+			auth.Metadata["access_token"] = "access-token-2"
+			return auth, nil
+		},
+		executeFn: func(context.Context, *Auth) (cliproxyexecutor.Response, error) {
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: 500, Message: "server error"}
+		},
+	}
+	manager, auth, model := newClaudeCancellationTestManager(t, executor, nil)
+	// Without timers the refused seat stays selectable.
+	manager.SetConfig(&config.Config{DisableCooling: true})
+	manager.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: "claude", Model: model, ExecutionSeq: manager.NextExecutionSeq(), Error: refusalError(403)})
+	refused, _ := manager.GetByID(auth.ID)
+	before := refused.Refusal()
+	if before == nil {
+		t.Fatal("no refusal recorded")
+	}
+	_, errExecute := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	after, _ := manager.GetByID(auth.ID)
+	if errExecute == nil || executor.executeCalls.Load() == 0 || after.Metadata["access_token"] != "access-token-2" {
+		t.Fatalf("fixture request: %v, %d sent, token %v", errExecute, executor.executeCalls.Load(), after.Metadata["access_token"])
+	}
+	requireRefusal(t, after, "forbidden", 403, before.Since, model)
 }

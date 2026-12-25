@@ -794,9 +794,13 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 		now = time.Now()
 	}
 	// A refusal stands until the grant is replaced, which the branches below
-	// decide together with InferenceVerified.
+	// decide together with InferenceVerified. A token that changes while a
+	// request is prepared is no sign-in, so there it outlives every branch.
 	if existing != nil {
 		updated.refusal = existing.refusal
+		if mode == updateModePrepare {
+			defer func() { updated.refusal = existing.refusal }()
+		}
 	}
 	// Switching a credential into a non-refreshable classification (such as explicit
 	// API key) invalidates stale OAuth renewal failure/sign-in state from prior runs.
