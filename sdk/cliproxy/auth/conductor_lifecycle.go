@@ -924,6 +924,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existing.InferenceVerified != existingBeforeSave.InferenceVerified ||
 		!existing.LastInferenceVerifiedAt.Equal(existingBeforeSave.LastInferenceVerifiedAt) ||
 		existing.refusal != existingBeforeSave.refusal ||
+		existing.grantCheck != existingBeforeSave.grantCheck ||
 		existing.RenewalVerified != existingBeforeSave.RenewalVerified ||
 		!existing.LastRenewalVerifiedAt.Equal(existingBeforeSave.LastRenewalVerifiedAt) {
 		probe := auth.Clone()
@@ -940,6 +941,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.InferenceVerified = probe.InferenceVerified
 		auth.LastInferenceVerifiedAt = probe.LastInferenceVerifiedAt
 		auth.refusal = probe.refusal
+		auth.grantCheck = probe.grantCheck
 		auth.RenewalVerified = probe.RenewalVerified
 		auth.LastRenewalVerifiedAt = probe.LastRenewalVerifiedAt
 		if authHasUnchangedRejectedRefreshToken(auth) && !existingBeforeSave.RequiresSignIn {
@@ -1370,6 +1372,9 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		if auth.CredentialVersion == 0 {
 			auth.CredentialVersion = 1
+		}
+		if auth.AdoptedAt.IsZero() {
+			auth.AdoptedAt = now
 		}
 		m.auths[auth.ID] = auth.Clone()
 	}

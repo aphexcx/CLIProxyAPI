@@ -220,6 +220,10 @@ per-seat polling slot. This does not bypass the one-minute polling budget.
 Independent 401/403, transient failures, forced cooldown rules, and `quota_cap`
 holds retain their existing behavior.
 
+A usage read never renews a Claude sign-in itself, but two refused checks (401)
+in a row, at least a minute apart, start one renewal, once until the account
+recovers or signs in anew.
+
 `GET /v8/management/credentials` adds `quota.windows`, keyed by `five_hour`,
 `seven_day`, and each model-window display name (such as `Fable`). Each value has
 `utilization`, `resets_at`, and `observed_at`. These observations and the
@@ -589,7 +593,7 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `siwc_expires_at` | optional RFC3339 string | Stored SIWC expiration, when available. |
 | `access_token_expires_at` | optional RFC3339 string | Active access token expiration deadline, when available. |
 | `next_refresh_after` | optional RFC3339 string | Next scheduled automatic refresh check, when in the future. |
-| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. |
+| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. For Claude, "Refresh token not found or invalid" is terminal only when Claude repeats it two minutes or more after the first time, because a renewal lost to a second renewer gets the same words. A renewal by hand of an account whose calls are already refused is stricter: there any refused grant is terminal at once. |
 | `renewal_state` | string | Renewal lifecycle state: `sign_in_required`, `expired_sign_in_required`, `retry_scheduled`, `awaiting_first_renewal`, or `renewal_verified`. |
 | `recovery_stage` | string | Post-login runtime adoption and verification stage: `sign_in_required`, `quota_blocked`, `loaded`, `inference_verified`, or `renewal_verified`. |
 | `adopted` | boolean | Whether the current credential version is loaded in the running auth manager. |
