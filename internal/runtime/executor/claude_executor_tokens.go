@@ -238,7 +238,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
 	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
-	applyClaudePreservedThinkingBindingDoc(doc)
+	applyClaudePreservedThinkingBindingForUpstreamDoc(doc, confirmedClaudeCode)
 	// Two different reasons converge on the same deletions, and they must stay
 	// separable.
 	//

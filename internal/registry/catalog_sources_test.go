@@ -73,7 +73,7 @@ func TestCatalogFetcherSources(t *testing.T) {
 }
 
 func TestGeneralCatalogRefreshPreservesForkModel(t *testing.T) {
-	const modelID = "claude-fable-5-2"
+	forkModelIDs := []string{"claude-fable-5-2", "claude-opus-5-6"}
 	// Use wire JSON: ModelInfo intentionally hides these fields when marshaled.
 	data := []byte(`{"claude":[{"id":"claude-existing","native_capabilities":{"web_search":true},"future_field":"keep"}],"codex-pro":[{"id":"gpt-existing","support_configuration_update":true}],"future_section":{"keep":true}}`)
 	var original map[string]any
@@ -89,7 +89,7 @@ func TestGeneralCatalogRefreshPreservesForkModel(t *testing.T) {
 	t.Cleanup(func() { modelsURLs = originalURLs })
 	for _, tc := range []struct {
 		name, source string
-		wantModel    bool
+		wantModels   bool
 	}{
 		{"official refresh", "", true},
 		{"explicit catalog", server.URL, false},
@@ -104,28 +104,87 @@ func TestGeneralCatalogRefreshPreservesForkModel(t *testing.T) {
 			if errUnmarshal := json.Unmarshal(fetched, &got); errUnmarshal != nil {
 				t.Fatal(errUnmarshal)
 			}
-			present := slices.ContainsFunc(got.Claude, func(model *ModelInfo) bool { return model.ID == modelID })
-			if present != tc.wantModel {
-				t.Fatalf("model present = %v, want %v", present, tc.wantModel)
+			for _, modelID := range forkModelIDs {
+				present := slices.ContainsFunc(got.Claude, func(model *ModelInfo) bool { return model.ID == modelID })
+				if present != tc.wantModels {
+					t.Fatalf("model %s present = %v, want %v", modelID, present, tc.wantModels)
+				}
 			}
 			if tc.source != embeddedCatalogSource {
 				var wire map[string]any
 				if errUnmarshal := json.Unmarshal(fetched, &wire); errUnmarshal != nil {
 					t.Fatal(errUnmarshal)
 				}
-				wire["claude"] = slices.DeleteFunc(wire["claude"].([]any), func(model any) bool { return model.(map[string]any)["id"] == modelID })
+				wire["claude"] = slices.DeleteFunc(wire["claude"].([]any), func(model any) bool {
+					return slices.Contains(forkModelIDs, model.(map[string]any)["id"].(string))
+				})
 				if !reflect.DeepEqual(wire, original) {
 					t.Fatal("refresh changed existing capability metadata or unknown catalog fields")
 				}
 			}
 		})
 	}
-	data = []byte(`{"claude":[{"id":"claude-fable-5-2","display_name":"Official Fable 5.2","native_capabilities":{"web_search":true}}]}`)
-	response.Store(data)
-	fetched, _, errFetch := fetchGeneralCatalogWithSource(context.Background(), "")
-	if errFetch != nil || string(fetched) != string(data) {
-		t.Fatalf("official model metadata was replaced: %v", errFetch)
-	}
+
+	t.Run("upstream entries win individually and together", func(t *testing.T) {
+		both := []byte(`{"claude":[{"id":"claude-fable-5-2","display_name":"Official Fable 5.2","native_capabilities":{"web_search":true}},{"id":"claude-opus-5-6","display_name":"Official Opus 5.6","native_capabilities":{"web_search":true}}]}`)
+		response.Store(both)
+		fetched, _, errFetch := fetchGeneralCatalogWithSource(context.Background(), "")
+		if errFetch != nil || string(fetched) != string(both) {
+			t.Fatalf("official model metadata was replaced: %v", errFetch)
+		}
+
+		onlyOpus56 := []byte(`{"claude":[{"id":"claude-opus-5-6","display_name":"Official Opus 5.6","native_capabilities":{"web_search":true}}]}`)
+		response.Store(onlyOpus56)
+		fetched, _, errFetch = fetchGeneralCatalogWithSource(context.Background(), "")
+		if errFetch != nil {
+			t.Fatal(errFetch)
+		}
+		var got staticModelsJSON
+		if errUnmarshal := json.Unmarshal(fetched, &got); errUnmarshal != nil {
+			t.Fatal(errUnmarshal)
+		}
+		var sawOpus56, sawFable52 bool
+		for _, m := range got.Claude {
+			switch m.ID {
+			case "claude-opus-5-6":
+				sawOpus56 = true
+				if m.DisplayName != "Official Opus 5.6" {
+					t.Fatalf("upstream claude-opus-5-6 display_name = %q, want Official Opus 5.6", m.DisplayName)
+				}
+			case "claude-fable-5-2":
+				sawFable52 = true
+			}
+		}
+		if !sawOpus56 || !sawFable52 {
+			t.Fatalf("expected both models when upstream supplies only opus 5.6: opus56=%v fable52=%v", sawOpus56, sawFable52)
+		}
+
+		onlyFable52 := []byte(`{"claude":[{"id":"claude-fable-5-2","display_name":"Official Fable 5.2","native_capabilities":{"web_search":true}}]}`)
+		response.Store(onlyFable52)
+		fetched, _, errFetch = fetchGeneralCatalogWithSource(context.Background(), "")
+		if errFetch != nil {
+			t.Fatal(errFetch)
+		}
+		got = staticModelsJSON{}
+		if errUnmarshal := json.Unmarshal(fetched, &got); errUnmarshal != nil {
+			t.Fatal(errUnmarshal)
+		}
+		sawOpus56, sawFable52 = false, false
+		for _, m := range got.Claude {
+			switch m.ID {
+			case "claude-fable-5-2":
+				sawFable52 = true
+				if m.DisplayName != "Official Fable 5.2" {
+					t.Fatalf("upstream claude-fable-5-2 display_name = %q, want Official Fable 5.2", m.DisplayName)
+				}
+			case "claude-opus-5-6":
+				sawOpus56 = true
+			}
+		}
+		if !sawOpus56 || !sawFable52 {
+			t.Fatalf("expected both models when upstream supplies only fable 5.2: opus56=%v fable52=%v", sawOpus56, sawFable52)
+		}
+	})
 }
 
 func TestCatalogSourceSwitchRejectsStalePublication(t *testing.T) {

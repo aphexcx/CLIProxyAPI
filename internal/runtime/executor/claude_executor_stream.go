@@ -301,7 +301,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 	}
 	stripDefaultKimiClaudeCodeAttributionDoc(auth, url, fp.ProfileClaudeCodeCLI, doc)
-	applyClaudePreservedThinkingBindingDoc(doc)
+	applyClaudePreservedThinkingBindingForUpstreamDoc(doc, confirmedClaudeCode)
 	// Keep built-in cleanup before the final user payload rules.
 	stripPromptCacheOptionsDoc(doc)
 	// User rules match the fully prepared business body and are applied only once.

@@ -158,6 +158,10 @@ type Auth struct {
 	InferenceVerified bool `json:"-"`
 	// LastInferenceVerifiedAt records when the current credential version last completed an inference response.
 	LastInferenceVerifiedAt time.Time `json:"-"`
+	// refusal is the provider's standing refusal of the account; see CredentialRefusal.
+	refusal *CredentialRefusal
+	// grantCheck is the open question whether Claude still knows the sign-in; see claudeGrantCheck.
+	grantCheck claudeGrantCheck
 	// RenewalVerified reports whether the current credential version completed an automatic/proactive refresh cycle.
 	RenewalVerified bool `json:"-"`
 	// LastRenewalVerifiedAt records when the current credential version last completed a token refresh.

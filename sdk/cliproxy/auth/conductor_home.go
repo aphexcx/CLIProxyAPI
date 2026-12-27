@@ -3234,6 +3234,7 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 		Model:             m.antigravityCreditsStateModel(c.auth, routeModel),
 		RouteModel:        routeModel,
 		Success:           false,
+		unsent:            true,
 		Error:             resultErrorFromError(errPrepare),
 		Options:           creditsOpts,
 		AccessToken:       authAccessTokenForRequest(creditsCtx, c.auth, creditsOpts.Headers),

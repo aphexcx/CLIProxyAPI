@@ -372,7 +372,10 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
+	// An account that Claude refuses altogether is renewed only to settle its grant
+	// check. A zero NextRefreshAfter is part of that state, so it stays zero meanwhile.
+	refused := auth != nil && hasUnauthorizedAuthFailure(auth)
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || (refused && !auth.grantCheckDue(now)) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -390,7 +393,9 @@ func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, regis
 		m.refreshJobs = make(map[string]*authRefreshJob)
 	}
 	m.refreshJobs[id] = job
-	auth.NextRefreshAfter = job.pendingUntil
+	if !refused {
+		auth.NextRefreshAfter = job.pendingUntil
+	}
 	auth.Generation++
 	auth.UpdatedAt = now
 	m.mu.Unlock()
@@ -793,6 +798,19 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	if now.IsZero() {
 		now = time.Now()
 	}
+	// A refusal stands until the grant is replaced, which the branches below
+	// decide together with InferenceVerified. A token that changes while a
+	// request is prepared is no sign-in, so there it outlives every branch.
+	if existing != nil {
+		updated.grantCheck = existing.grantCheck
+		if mode == updateModeRefresh {
+			updated.grantCheck = claudeGrantCheck{} // Claude has just renewed the sign-in.
+		}
+		updated.refusal = existing.refusal
+		if mode == updateModePrepare {
+			defer func() { updated.refusal = existing.refusal }()
+		}
+	}
 	// Switching a credential into a non-refreshable classification (such as explicit
 	// API key) invalidates stale OAuth renewal failure/sign-in state from prior runs.
 	if mode != updateModeRefresh && authDisallowsRefresh(updated) {
@@ -810,6 +828,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			updated.InferenceVerified = false
 			updated.LastInferenceVerifiedAt = time.Time{}
+			updated.refusal = nil
 		} else {
 			updated.AdoptedAt = existing.AdoptedAt
 			if updated.AdoptedAt.IsZero() {
@@ -895,6 +914,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			updated.InferenceVerified = false
 			updated.LastInferenceVerifiedAt = time.Time{}
+			updated.refusal = nil
 			updated.RenewalVerified = false
 			updated.LastRenewalVerifiedAt = time.Time{}
 			return
@@ -949,6 +969,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			updated.InferenceVerified = false
 			updated.LastInferenceVerifiedAt = time.Time{}
+			updated.refusal = nil
 			updated.RenewalVerified = false
 			updated.LastRenewalVerifiedAt = time.Time{}
 			return
@@ -972,6 +993,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
 			updated.InferenceVerified = false
 			updated.LastInferenceVerifiedAt = time.Time{}
+			updated.refusal = nil
 			updated.RenewalVerified = false
 			updated.LastRenewalVerifiedAt = time.Time{}
 			if exp, ok := updated.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
@@ -2160,7 +2182,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
 		return nil, errors.New("auth refresh skipped due to antigravity tos_violation")
 	}
-	if hasUnauthorizedAuthFailure(auth) && !forceRefresh {
+	if hasUnauthorizedAuthFailure(auth) && !forceRefresh && !auth.grantCheckDue(time.Now()) {
 		return nil, errors.New("auth is unauthorized")
 	}
 
@@ -2336,7 +2358,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && !authDisallowsRefresh(current) {
 			pendingJob := m.refreshJobs[id]
 			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
-			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
+			if _, open := current.openGrantCheck(); open && hasUnauthorizedAuthFailure(current) {
+				current.grantCheck.next = retryAfter // Its zero NextRefreshAfter stays, see markRefreshPending.
+			} else if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
 				current.NextRefreshAfter = retryAfter
 			}
 			m.auths[id] = current
@@ -2625,9 +2649,17 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			delete(m.deferredRefreshLog, id)
 		}
 		generation := current.Generation
-		decision = ApplyCredentialRefreshFailure(current, err, now, RefreshFailureOptions{
-			RejectedAccessToken: failedAccessToken, Force: forceRefresh, SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
+		errSettled := current.settleGrantRefusal(err, now)
+		// Force makes every refused grant final on an account that Claude refuses
+		// altogether. The hub's own second try may bring only words that are final anyway.
+		_, asking := current.openGrantCheck()
+		decision = ApplyCredentialRefreshFailure(current, errSettled, now, RefreshFailureOptions{
+			RejectedAccessToken: failedAccessToken, Force: forceRefresh || (asking && isTerminalRefreshError(current, errSettled)), SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
 		})
+		current.updateGrantCheck(err, now)
+		if _, open := current.openGrantCheck(); open {
+			decision.Reschedule = true
+		}
 		// Every failure that changed the kept credential notifies auth-change
 		// watchers, so the quota poll can cancel a stalled usage read when the
 		// credential stops being eligible (for example "invalid grant (retrying)").
@@ -2760,6 +2792,8 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 		} else {
 			if decision.Terminal || invalidGrant {
 				current.RequiresSignIn = true
+				current.RenewalVerified = false
+				current.LastRenewalVerifiedAt = time.Time{}
 				recordRejectedRefreshTokens(current, err)
 				if current.RenewalEventAt.IsZero() {
 					current.RenewalEventAt = now

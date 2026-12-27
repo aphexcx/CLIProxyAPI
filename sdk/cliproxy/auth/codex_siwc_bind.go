@@ -114,6 +114,11 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		updated.Metadata = disk
 		updated.Storage = nil
 		updated.CodexRefreshPatch = nil
+		// A new sign-in ends a refusal, the saved one too.
+		if updated.refusal != nil {
+			updated.refusal = nil
+			cooldownChanged = true
+		}
 		// The file owns this toggle; stale attribute overrides must not mask it
 		// or prevent a later file edit from disabling SIWC.
 		delete(updated.Attributes, "use_siwc")

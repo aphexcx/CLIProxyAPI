@@ -220,6 +220,10 @@ per-seat polling slot. This does not bypass the one-minute polling budget.
 Independent 401/403, transient failures, forced cooldown rules, and `quota_cap`
 holds retain their existing behavior.
 
+A usage read never renews a Claude sign-in itself, but two refused checks (401)
+in a row, at least a minute apart, start one renewal, once until the account
+recovers or signs in anew.
+
 `GET /v8/management/credentials` adds `quota.windows`, keyed by `five_hour`,
 `seven_day`, and each model-window display name (such as `Fable`). Each value has
 `utilization`, `resets_at`, and `observed_at`. These observations and the
@@ -251,6 +255,62 @@ They expire at `resets_at`; `/routing/cooldown/reset` clears them immediately,
 and a later usage poll may restore a hold if the window remains full.
 `routing.cooldown.save-cooldown-status: true` persists holds across restarts;
 usage observations and ranks are never written to auth files.
+
+### Refused credentials
+
+Every entry of `GET /v8/management/credentials` has a `refusal` field. It is
+`null`, or it states that the provider refuses requests on the account and has
+answered none since:
+
+```json
+{
+  "reason": "forbidden",
+  "http_status": 403,
+  "since": "2026-12-25T07:00:00Z",
+  "models": ["claude-opus-5-6"]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `reason` | The word for the status: `unauthorized` (401), `payment_required` (402) or `forbidden` (403). |
+| `http_status` | The status of the newest refused request. |
+| `since` | When the first refused request failed, in UTC. Later refusals do not move it. |
+| `models` | The models refused since then, each once, sorted, named as in `cooldowns`. Empty when the request named no model. |
+
+- **Set** by the first request the provider answers with 401, 402 or 403. It is not
+  set by a Cloudflare challenge, a model the account cannot use, a request-scoped or
+  transport error, a 401 of an alternate token or one the hub could not classify, a
+  failed token renewal or usage poll, or any other status. A credit-balance error
+  that comes as a 400 does not set it, although `cooldowns` calls it
+  `payment_required`. A 401 some providers' code raises before sending, because the
+  credential has no token or no base URL, does set it. For a credential whose group
+  is marked `outside`, the hub replaces the provider's text before it classes the
+  error, so there a 403 for a Cloudflare challenge or for a request's content sets
+  `forbidden`, and a credit-balance error sets `payment_required`. Such a credential
+  comes from the configuration and has no file, so this list has no entry for it.
+- **Changed** by a later refusal with another status: `reason` and `http_status`
+  follow the newest one.
+- **Ended** by a completed answer to a request on the credential, on any model, or by
+  a new sign-in. An answer to a request sent before the latest refusal does not end
+  it, nor does one the hub does not recognize as a completed generation, such as a
+  token count, an answer it sees cut at the token limit, a stream it sees end with no
+  terminal event, an image, audio or video result, or a Muse Code relay call. An
+  automatic renewal, `/routing/cooldown/reset`, disabling the credential and a usage
+  poll do not end it.
+
+This differs from `cooldowns`, which lists running timers only: the cooldown of a
+refused model ends after 30 minutes, the refusal does not. The field reports; it
+never decides whether a credential is used. It carries no provider text.
+
+The refusal is kept in memory, so a restart ends it, unless
+`routing.cooldown.save-cooldown-status: true` saves it with the cooldowns. A restored
+refusal ends like any other. A sign-in the saved state could not record, because the
+server was stopped or saving was off, does not remove it: it then stands until the
+next completed answer.
+
+Under a parent hub (CLIProxyAPIHome) the field is `null`, as `cooldowns` is. The v0
+list does not have it.
 
 ### Claude seat reserve
 
@@ -533,7 +593,7 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `siwc_expires_at` | optional RFC3339 string | Stored SIWC expiration, when available. |
 | `access_token_expires_at` | optional RFC3339 string | Active access token expiration deadline, when available. |
 | `next_refresh_after` | optional RFC3339 string | Next scheduled automatic refresh check, when in the future. |
-| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. |
+| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. For Claude, "Refresh token not found or invalid" is terminal only when Claude repeats it two minutes or more after the first time, because a renewal lost to a second renewer gets the same words. A renewal by hand of an account whose calls are already refused is stricter: there any refused grant is terminal at once. |
 | `renewal_state` | string | Renewal lifecycle state: `sign_in_required`, `expired_sign_in_required`, `retry_scheduled`, `awaiting_first_renewal`, or `renewal_verified`. |
 | `recovery_stage` | string | Post-login runtime adoption and verification stage: `sign_in_required`, `quota_blocked`, `loaded`, `inference_verified`, or `renewal_verified`. |
 | `adopted` | boolean | Whether the current credential version is loaded in the running auth manager. |

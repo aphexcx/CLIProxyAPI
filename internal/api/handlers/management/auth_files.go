@@ -131,7 +131,21 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	}
 	auths := h.authManager.List()
 	observedAt := time.Now().UTC()
-	cooldownsKnown := !h.authManager.HomeEnabled()
+	// A parent hub holds this state itself, so here it is unknown, not empty.
+	stateKnown := !h.authManager.HomeEnabled()
+	addRequestState := func(entry gin.H, auth *coreauth.Auth) {
+		entry["cooldowns"] = nil
+		if quota.v8 {
+			entry["refusal"] = nil
+		}
+		if !stateKnown {
+			return
+		}
+		entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
+		if quota.v8 {
+			entry["refusal"] = auth.Refusal()
+		}
+	}
 	if pagination.enabled {
 		matching := make([]*coreauth.Auth, 0, len(auths))
 		for _, auth := range auths {
@@ -148,10 +162,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		files := make([]gin.H, 0, end-start)
 		for _, auth := range matching[start:end] {
 			if entry := h.buildAuthFileEntry(auth, quota); entry != nil {
-				entry["cooldowns"] = nil
-				if cooldownsKnown {
-					entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
-				}
+				addRequestState(entry, auth)
 				files = append(files, entry)
 			}
 		}
@@ -164,10 +175,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 			continue
 		}
 		if entry := h.buildAuthFileEntry(auth, quota); entry != nil {
-			entry["cooldowns"] = nil
-			if cooldownsKnown {
-				entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
-			}
+			addRequestState(entry, auth)
 			files = append(files, entry)
 		}
 	}
@@ -423,6 +431,9 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 	for _, candidate := range matching[start:end] {
 		name := candidate.entry.Name()
 		fileData := gin.H{"name": name, "size": candidate.info.Size(), "modtime": candidate.info.ModTime(), "cooldowns": nil}
+		if isV8 {
+			fileData["refusal"] = nil
+		}
 
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)

@@ -104,6 +104,8 @@ func TestApplyThinking_ClaudeDisabledFallsBackOnAdaptiveOnlyModels(t *testing.T)
 		{model: "claude-opus-5-5", wantThinking: "adaptive", wantEffort: "low"},
 		{model: "claude-opus-5-5[1m]", wantThinking: "adaptive", wantEffort: "low"},
 		{model: "claude-opus-5-5-20261001", wantThinking: "adaptive", wantEffort: "low"},
+		{model: "claude-opus-5-6", wantThinking: "adaptive", wantEffort: "low"},
+		{model: "claude-opus-5-6[1m]", wantThinking: "adaptive", wantEffort: "low"},
 		{model: "claude-fable-5", wantThinking: "adaptive", wantEffort: "low"},
 		{model: "claude-fable-5[1m]", wantThinking: "adaptive", wantEffort: "low"},
 		{model: "claude-fable-5-1", wantThinking: "adaptive", wantEffort: "low"},
@@ -158,6 +160,9 @@ func TestApplyThinking_ClaudeDisabledFallbackInputs(t *testing.T) {
 		{name: "suffix zero", body: activeWithExtras, model: "claude-opus-5-5(0)"},
 		{name: "zero budget", body: `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0,"display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`, model: "claude-opus-5-5"},
 		{name: "zero budget onopus5", body: `{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0,"display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`, model: "claude-opus-5"},
+		{name: "opus56 suffix none", body: `{"model":"claude-opus-5-6","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":8000,"display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`, model: "claude-opus-5-6(none)"},
+		{name: "opus56 suffix zero", body: `{"model":"claude-opus-5-6","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":8000,"display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`, model: "claude-opus-5-6(0)"},
+		{name: "opus56 zero budget", body: `{"model":"claude-opus-5-6","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0,"display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`, model: "claude-opus-5-6"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -190,6 +195,57 @@ func TestApplyThinking_ClaudeDisabledFallbackInputs(t *testing.T) {
 	}
 }
 
+func TestApplyThinking_ClaudeOpus56PassthroughAndEfforts(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-opus-5-6[1m]"} {
+		t.Run(model+"/no_config_passthrough", func(t *testing.T) {
+			body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+			out, err := thinking.ApplyThinking(body, model, "claude", "claude", "claude")
+			if err != nil {
+				t.Fatalf("ApplyThinking: %v", err)
+			}
+			if ojson.GetBytes(out, "thinking").Exists() {
+				t.Fatalf("expected no thinking field on passthrough: %s", out)
+			}
+			if ojson.GetBytes(out, "output_config.effort").Exists() {
+				t.Fatalf("expected no synthesized effort on passthrough: %s", out)
+			}
+		})
+
+		for _, effort := range []string{"high", "max"} {
+			t.Run(model+"/suffix_"+effort, func(t *testing.T) {
+				body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+				out, err := thinking.ApplyThinking(body, model+"("+effort+")", "claude", "claude", "claude")
+				if err != nil {
+					t.Fatalf("ApplyThinking: %v", err)
+				}
+				if got := ojson.GetBytes(out, "thinking.type").String(); got != "adaptive" {
+					t.Fatalf("thinking.type = %q, want adaptive; body=%s", got, out)
+				}
+				if got := ojson.GetBytes(out, "output_config.effort").String(); got != effort {
+					t.Fatalf("output_config.effort = %q, want %q; body=%s", got, effort, out)
+				}
+				if ojson.GetBytes(out, "thinking.budget_tokens").Exists() {
+					t.Fatalf("adaptive-only model received budget_tokens: %s", out)
+				}
+			})
+
+			t.Run(model+"/body_effort_"+effort, func(t *testing.T) {
+				body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"` + effort + `"}}`)
+				out, err := thinking.ApplyThinking(body, model, "claude", "claude", "claude")
+				if err != nil {
+					t.Fatalf("ApplyThinking: %v", err)
+				}
+				if got := ojson.GetBytes(out, "output_config.effort").String(); got != effort {
+					t.Fatalf("output_config.effort = %q, want %q; body=%s", got, effort, out)
+				}
+				if ojson.GetBytes(out, "thinking.type").String() == "disabled" {
+					t.Fatalf("unexpected disabled thinking: %s", out)
+				}
+			})
+		}
+	}
+}
+
 // Opus 4.7, Opus 4.8, Fable 5, and Fable 5.1 reject thinking.budget_tokens and
 // accept only adaptive thinking with output_config.effort. Numeric budgets must
 // map to the nearest effort level, and auto must stay plain adaptive without
@@ -202,6 +258,8 @@ func TestApplyThinking_ClaudeAdaptiveOnlyModelsConvertBudgetAndAuto(t *testing.T
 		"claude-fable-5-1",
 		"claude-fable-5-2",
 		"claude-fable-5-2[1m]",
+		"claude-opus-5-6",
+		"claude-opus-5-6[1m]",
 	}
 	for _, model := range adaptiveOnlyModels {
 		t.Run(model+"/native_budget_tokens", func(t *testing.T) {

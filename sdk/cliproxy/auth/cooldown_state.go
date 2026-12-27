@@ -117,6 +117,9 @@ type CooldownStateRecord struct {
 	// IndependentNonAuthNonCapacityCooldownUntil persists NonAuthNonCapacityCooldownUntil
 	// for IndependentState beneath a credential_quota wrap.
 	IndependentNonAuthNonCapacityCooldownUntil time.Time `json:"independent_non_auth_non_capacity_cooldown_until,omitempty"`
+	// Refusal persists the provider's standing refusal of the account on the
+	// Model=="" record. It has no deadline, so that record may carry nothing else.
+	Refusal *CredentialRefusal `json:"refusal,omitempty"`
 }
 
 // CooldownStateStore persists runtime cooldown state independently from auth tokens.

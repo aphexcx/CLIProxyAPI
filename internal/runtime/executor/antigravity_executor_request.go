@@ -123,7 +123,8 @@ type antigravityPreparedRequest struct {
 	cooldownRejected   bool
 }
 
-func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool) (antigravityPreparedRequest, error) {
+func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool) (_ antigravityPreparedRequest, errUnsent error) {
+	defer func() { errUnsent = markUnsent(errUnsent) }()
 	source := opts.OriginalRequest
 	if len(source) == 0 {
 		source = req.Payload
@@ -654,7 +655,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	alt, baseURL string,
 	captureUnfinalizedBase bool,
 	derivedSessionIDs ...string,
-) (antigravityBuiltRequest, error) {
+) (_ antigravityBuiltRequest, errUnsent error) {
+	defer func() { errUnsent = markUnsent(errUnsent) }()
 	var out antigravityBuiltRequest
 	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
 		return out, errDenied
