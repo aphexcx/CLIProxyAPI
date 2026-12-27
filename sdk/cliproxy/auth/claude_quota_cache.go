@@ -45,6 +45,9 @@ type claudeQuotaPollSeat struct {
 	jitter       time.Duration
 	usage        json.RawMessage
 	lastFailed   bool
+	refusedAt    time.Time // first of the refused checks in a row
+	refusedToken string    // access token of these checks
+	renewedToken string    // access token whose refusals already started a renewal
 }
 
 // ClaudeQuotaSnapshot contains only runtime usage, never credential material.
@@ -311,13 +314,20 @@ func (m *Manager) recordClaudeQuotaPoll(base *Auth, started time.Time, errPoll e
 		}
 	}
 	log.WithFields(log.Fields{"auth_file": claudeQuotaName(base), "http_status": status, "latency_ms": time.Since(started).Milliseconds(), "success": errPoll == nil}).Info(strings.ToLower(base.Provider) + " quota: usage poll")
+	askedForRenewal := false
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if seat := m.quotaPollSeats[base.ID]; seat != nil && seat.epoch == base.RegistrationEpoch && !seat.lastAttempt.After(started) && sameClaudeQuotaCredential(m.auths[base.ID], base) {
 		seat.lastStatus = status
 		seat.lastFailed = errPoll != nil
 		if status == 429 {
 			seat.rateLimits++
 		}
+		if strings.EqualFold(base.Provider, "claude") && seat.observeUsageAnswer(quotaPollToken(base), status) {
+			askedForRenewal = m.auths[base.ID].askForGrantCheck()
+		}
+	}
+	m.mu.Unlock()
+	if askedForRenewal {
+		m.queueRefreshReschedule(base.ID)
 	}
 }

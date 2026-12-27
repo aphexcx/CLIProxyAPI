@@ -589,7 +589,7 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `siwc_expires_at` | optional RFC3339 string | Stored SIWC expiration, when available. |
 | `access_token_expires_at` | optional RFC3339 string | Active access token expiration deadline, when available. |
 | `next_refresh_after` | optional RFC3339 string | Next scheduled automatic refresh check, when in the future. |
-| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. |
+| `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. For Claude, "Refresh token not found or invalid" is terminal only when Claude repeats it two minutes or more after the first time, because a renewal lost to a second renewer gets the same words. |
 | `renewal_state` | string | Renewal lifecycle state: `sign_in_required`, `expired_sign_in_required`, `retry_scheduled`, `awaiting_first_renewal`, or `renewal_verified`. |
 | `recovery_stage` | string | Post-login runtime adoption and verification stage: `sign_in_required`, `quota_blocked`, `loaded`, `inference_verified`, or `renewal_verified`. |
 | `adopted` | boolean | Whether the current credential version is loaded in the running auth manager. |

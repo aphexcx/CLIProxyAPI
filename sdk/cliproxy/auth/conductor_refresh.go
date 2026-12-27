@@ -372,7 +372,10 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
+	// An account that Claude refuses altogether is renewed only to settle its grant
+	// check. A zero NextRefreshAfter is part of that state, so it stays zero meanwhile.
+	refused := auth != nil && hasUnauthorizedAuthFailure(auth)
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || (refused && !auth.grantCheckDue(now)) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -390,7 +393,9 @@ func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, regis
 		m.refreshJobs = make(map[string]*authRefreshJob)
 	}
 	m.refreshJobs[id] = job
-	auth.NextRefreshAfter = job.pendingUntil
+	if !refused {
+		auth.NextRefreshAfter = job.pendingUntil
+	}
 	auth.Generation++
 	auth.UpdatedAt = now
 	m.mu.Unlock()
@@ -797,6 +802,10 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	// decide together with InferenceVerified. A token that changes while a
 	// request is prepared is no sign-in, so there it outlives every branch.
 	if existing != nil {
+		updated.grantCheck = existing.grantCheck
+		if mode == updateModeRefresh {
+			updated.grantCheck = claudeGrantCheck{} // Claude has just renewed the sign-in.
+		}
 		updated.refusal = existing.refusal
 		if mode == updateModePrepare {
 			defer func() { updated.refusal = existing.refusal }()
@@ -2173,7 +2182,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
 		return nil, errors.New("auth refresh skipped due to antigravity tos_violation")
 	}
-	if hasUnauthorizedAuthFailure(auth) && !forceRefresh {
+	if hasUnauthorizedAuthFailure(auth) && !forceRefresh && !auth.grantCheckDue(time.Now()) {
 		return nil, errors.New("auth is unauthorized")
 	}
 
@@ -2638,9 +2647,13 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			delete(m.deferredRefreshLog, id)
 		}
 		generation := current.Generation
-		decision = ApplyCredentialRefreshFailure(current, err, now, RefreshFailureOptions{
-			RejectedAccessToken: failedAccessToken, Force: forceRefresh, SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
+		decision = ApplyCredentialRefreshFailure(current, current.settleGrantRefusal(err, now), now, RefreshFailureOptions{
+			RejectedAccessToken: failedAccessToken, Force: forceRefresh || current.grantCheckDue(now), SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
 		})
+		current.updateGrantCheck(err, now)
+		if _, open := current.openGrantCheck(); open {
+			decision.Reschedule = true
+		}
 		// Every failure that changed the kept credential notifies auth-change
 		// watchers, so the quota poll can cancel a stalled usage read when the
 		// credential stops being eligible (for example "invalid grant (retrying)").
