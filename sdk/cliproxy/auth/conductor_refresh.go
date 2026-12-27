@@ -2649,8 +2649,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			delete(m.deferredRefreshLog, id)
 		}
 		generation := current.Generation
-		decision = ApplyCredentialRefreshFailure(current, current.settleGrantRefusal(err, now), now, RefreshFailureOptions{
-			RejectedAccessToken: failedAccessToken, Force: forceRefresh || current.grantCheckDue(now), SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
+		errSettled := current.settleGrantRefusal(err, now)
+		// Force makes every refused grant final on an account that Claude refuses
+		// altogether. The hub's own second try may bring only words that are final anyway.
+		_, asking := current.openGrantCheck()
+		decision = ApplyCredentialRefreshFailure(current, errSettled, now, RefreshFailureOptions{
+			RejectedAccessToken: failedAccessToken, Force: forceRefresh || (asking && isTerminalRefreshError(current, errSettled)), SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
 		})
 		current.updateGrantCheck(err, now)
 		if _, open := current.openGrantCheck(); open {
@@ -2786,9 +2790,10 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 			decision.Unschedule = true
 			decision.disabled = true
 		} else {
-			// The words of a sign-out are Terminal only once they are settled.
-			if decision.Terminal || (invalidGrant && !isClaudeGrantNotFoundError(current, err)) {
+			if decision.Terminal || invalidGrant {
 				current.RequiresSignIn = true
+				current.RenewalVerified = false
+				current.LastRenewalVerifiedAt = time.Time{}
 				recordRejectedRefreshTokens(current, err)
 				if current.RenewalEventAt.IsZero() {
 					current.RenewalEventAt = now

@@ -1373,6 +1373,9 @@ func (m *Manager) Load(ctx context.Context) error {
 		if auth.CredentialVersion == 0 {
 			auth.CredentialVersion = 1
 		}
+		if auth.AdoptedAt.IsZero() {
+			auth.AdoptedAt = now
+		}
 		m.auths[auth.ID] = auth.Clone()
 	}
 
