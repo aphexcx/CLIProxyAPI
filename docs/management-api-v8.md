@@ -220,8 +220,9 @@ per-seat polling slot. This does not bypass the one-minute polling budget.
 Independent 401/403, transient failures, forced cooldown rules, and `quota_cap`
 holds retain their existing behavior.
 
-A usage read never renews a Claude sign-in itself, but two reads in a row that
-Claude refuses with 401 start one renewal, which rotates the refresh token.
+A usage read never renews a Claude sign-in itself, but two refused checks (401)
+in a row, at least a minute apart, start one renewal, once until the account
+recovers or signs in anew.
 
 `GET /v8/management/credentials` adds `quota.windows`, keyed by `five_hour`,
 `seven_day`, and each model-window display name (such as `Fable`). Each value has

@@ -596,7 +596,8 @@ upstream:
       # Enable OAuth usage reads and per-model holds; default off.
       enabled: false
       # Poll each enabled Claude OAuth seat. A check itself never rotates the refresh token, but
-      # two checks in a row that Claude refuses with 401 start one renewal of the sign-in.
+      # two refused checks (401) in a row, at least a minute apart, start one renewal, once
+      # until the account recovers or signs in anew.
       # The shared scheduler enforces at least 1m per seat, with jitter and staggered launches.
       poll-interval: "1m"
       # Hold governed models at this utilization percentage (greater than 0, at most 100).
