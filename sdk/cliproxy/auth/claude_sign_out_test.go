@@ -3,12 +3,14 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -61,8 +63,8 @@ func (c *signOutClaude) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
 			return nil, errRenew
 		}
 	}
-	auth.Metadata["access_token"] = "renewed-at"
-	auth.Metadata["refresh_token"] = "renewed-rt"
+	auth.Metadata["access_token"] = fmt.Sprintf("renewed-%d-at", c.renewals)
+	auth.Metadata["refresh_token"] = fmt.Sprintf("renewed-%d-rt", c.renewals)
 	auth.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
 	return auth, nil
 }
@@ -218,7 +220,7 @@ func TestClaudeSignOutIsFoundByTheUsageCheck(t *testing.T) {
 	})
 }
 
-// The night of 2026-12-27: one renewal by hand after the first refused check,
+// The night of 2026-12-27 (UTC): one renewal by hand after the first refused check,
 // then one model call ten seconds later.
 func TestClaudeSignOutAsMeasured(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -523,6 +525,83 @@ func TestClaudePauseHoldsTheSecondTry(t *testing.T) {
 		hub.pass(time.Minute)
 		if !hub.account().RequiresSignIn {
 			t.Fatal("the account does not ask for a sign-in after its pause")
+		}
+	})
+}
+
+// Renewals by hand do not shorten the two minutes, also not on an account that
+// Claude refuses altogether. "all" renews every account in one press.
+func TestClaudeRenewalByHandDoesNotMarkEarly(t *testing.T) {
+	for _, calledFirst := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			hub := newSignOutHub(t)
+			hub.claude.signOut("first", errGrantNotFound)
+			if calledFirst {
+				if errCall := hub.call(signOutModel); errCall == nil {
+					t.Fatal("a call with a revoked token succeeded")
+				}
+			}
+			for range 3 {
+				if _, errRenew := hub.ForceRefreshAuth(context.Background(), signOutAuthID); errRenew == nil {
+					t.Fatal("the renewal of a signed-out account succeeded")
+				}
+				hub.neverMarked(10 * time.Second)
+			}
+			hub.pass(5 * time.Minute)
+			if !hub.account().RequiresSignIn {
+				t.Fatalf("called=%v: the account does not ask for a sign-in", calledFirst)
+			}
+			if _, errRenew := hub.ForceRefreshAuth(context.Background(), signOutAuthID); errRenew == nil || !hub.account().RequiresSignIn {
+				t.Fatalf("called=%v: one more refused renewal took the mark away", calledFirst)
+			}
+		})
+	}
+}
+
+// Claude accepts the renewal and goes on refusing the usage checks. The hub's own
+// renewal is no change: it must not renew a good account again and again.
+func TestClaudeAcceptedRenewalIsNotRepeated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := newSignOutHub(t)
+		hub.claude.mu.Lock()
+		hub.claude.usageAnswer = func(string) error { return errUsageRefused }
+		hub.claude.mu.Unlock()
+		hub.neverMarked(3 * time.Hour)
+		if reads, renewals := hub.claude.counts(); reads < 30 || renewals != 1 {
+			t.Fatalf("%d refused usage checks started %d renewals, want 1", reads, renewals)
+		}
+		hub.signInAgain("second")
+		hub.neverMarked(time.Hour)
+		if _, renewals := hub.claude.counts(); renewals != 2 {
+			t.Fatalf("%d renewals after a new sign-in, want 2", renewals)
+		}
+	})
+}
+
+// A computer that is about to sleep puts a renewal off. The refused account stays
+// refused meanwhile, and the second try follows when the computer is awake.
+func TestClaudeSecondTryPutOffKeepsTheAccountRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := newSignOutHub(t)
+		hub.claude.signOut("first", errGrantNotFound)
+		if errCall := hub.call(signOutModel); errCall == nil {
+			t.Fatal("a call with a revoked token succeeded")
+		}
+		served := len(hub.claude.ExecuteCalls())
+		hub.claude.signOut("first", baseauth.ErrRefreshDeferred)
+		for range 180 {
+			hub.pass(time.Second)
+			if !HasUnauthorizedAuthFailure(hub.account()) {
+				t.Fatal("the account left its refused state because a renewal was put off")
+			}
+			if errCall := hub.call(signOutOther); errCall == nil || len(hub.claude.ExecuteCalls()) != served {
+				t.Fatal("a call went out with a token that Claude had refused")
+			}
+		}
+		hub.claude.signOut("first", errGrantNotFound)
+		hub.pass(10 * time.Second)
+		if !hub.account().RequiresSignIn {
+			t.Fatal("the account does not ask for a sign-in after the put-off try")
 		}
 	})
 }

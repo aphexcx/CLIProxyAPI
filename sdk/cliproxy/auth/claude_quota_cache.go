@@ -47,7 +47,7 @@ type claudeQuotaPollSeat struct {
 	lastFailed   bool
 	refusedAt    time.Time // first of the refused checks in a row
 	refusedToken string    // access token of these checks
-	renewedToken string    // access token whose refusals already started a renewal
+	renewedAt    time.Time // when such checks last started a renewal
 }
 
 // ClaudeQuotaSnapshot contains only runtime usage, never credential material.
@@ -322,7 +322,7 @@ func (m *Manager) recordClaudeQuotaPoll(base *Auth, started time.Time, errPoll e
 		if status == 429 {
 			seat.rateLimits++
 		}
-		if strings.EqualFold(base.Provider, "claude") && seat.observeUsageAnswer(quotaPollToken(base), status) {
+		if strings.EqualFold(base.Provider, "claude") && seat.observeUsageAnswer(m.auths[base.ID], status) {
 			askedForRenewal = m.auths[base.ID].askForGrantCheck()
 		}
 	}

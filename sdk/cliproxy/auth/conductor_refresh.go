@@ -2358,7 +2358,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && !authDisallowsRefresh(current) {
 			pendingJob := m.refreshJobs[id]
 			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
-			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
+			if _, open := current.openGrantCheck(); open && hasUnauthorizedAuthFailure(current) {
+				current.grantCheck.next = retryAfter // Its zero NextRefreshAfter stays, see markRefreshPending.
+			} else if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
 				current.NextRefreshAfter = retryAfter
 			}
 			m.auths[id] = current
@@ -2784,7 +2786,8 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 			decision.Unschedule = true
 			decision.disabled = true
 		} else {
-			if decision.Terminal || invalidGrant {
+			// The words of a sign-out are Terminal only once they are settled.
+			if decision.Terminal || (invalidGrant && !isClaudeGrantNotFoundError(current, err)) {
 				current.RequiresSignIn = true
 				recordRejectedRefreshTokens(current, err)
 				if current.RenewalEventAt.IsZero() {

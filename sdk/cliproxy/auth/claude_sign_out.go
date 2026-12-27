@@ -94,18 +94,20 @@ func (a *Auth) updateGrantCheck(err error, now time.Time) {
 
 // observeUsageAnswer counts usage checks that Claude refuses with 401 and reports when
 // a renewal should find out why. One refusal is not enough: right after a sign-in Claude
-// can refuse a good token for a minute. Each access token gets one such renewal, until
-// Claude answers a check again. Callers hold m.mu.
-func (s *claudeQuotaPollSeat) observeUsageAnswer(accessToken string, status int) bool {
+// can refuse a good token for a minute. Each sign-in gets one such renewal, until Claude
+// answers a check again. AdoptedAt tells a new sign-in from a token that the hub renewed
+// itself. Callers hold m.mu.
+func (s *claudeQuotaPollSeat) observeUsageAnswer(auth *Auth, status int) bool {
+	accessToken := quotaPollToken(auth)
 	switch {
 	case status == http.StatusOK:
-		s.refusedAt, s.refusedToken, s.renewedToken = time.Time{}, "", ""
+		s.refusedAt, s.renewedAt = time.Time{}, time.Time{}
 	case status != http.StatusUnauthorized:
 		s.refusedAt = time.Time{}
 	case s.refusedAt.IsZero() || s.refusedToken != accessToken:
 		s.refusedAt, s.refusedToken = s.lastAttempt, accessToken
-	case s.renewedToken != accessToken && s.lastAttempt.Sub(s.refusedAt) >= claudeQuotaMinimumPollInterval:
-		s.renewedToken = accessToken
+	case s.lastAttempt.Sub(s.refusedAt) >= claudeQuotaMinimumPollInterval && (s.renewedAt.IsZero() || s.renewedAt.Before(auth.AdoptedAt)):
+		s.renewedAt = s.lastAttempt
 		return true
 	}
 	return false
