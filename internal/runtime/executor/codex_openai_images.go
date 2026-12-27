@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -165,7 +164,16 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
-	for _, line := range bytes.Split(data, []byte("\n")) {
+	// One event at a time, as every Codex SSE reader of this executor reads: an error name anywhere in an event
+	// makes it an error, and a terminal's whole event is read before anything commits it.
+	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	var eventName helps.CodexSSEEventName
+	for events.Scan() {
+		line := events.Bytes()
+		if eventName.Observe(line) {
+			err = newCodexErrorEventNameStreamError()
+			return resp, err
+		}
 		if !bytes.HasPrefix(line, dataTag) {
 			continue
 		}
@@ -175,10 +183,18 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 			err = errEvent
 			return resp, err
 		}
+		if eventName.IsError() {
+			err = newCodexErrorEventNameStreamError()
+			return resp, err
+		}
 		switch ojson.GetBytesNoCopy(eventData, "type").String() {
 		case "response.output_item.done":
 			collectCodexOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
 		case "response.completed":
+			if errTail := codexTerminalEventTailErr(events, &eventName); errTail != nil {
+				err = errTail
+				return resp, err
+			}
 			if detail, ok := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); ok {
 				reporter.Publish(ctx, detail)
 			}
@@ -299,22 +315,37 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 			}
 		}
 
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 52_428_800) // 50MB
+		// One event at a time, as every Codex SSE reader of this executor reads: an error name anywhere in an
+		// event makes it an error, and a terminal's whole event is read before anything commits it.
+		scanner := helps.NewCodexSSEScanner(ctx, httpResp.Body, 52_428_800) // 50MB
+		scanner.SetOnLine(func(rawLine []byte) {
+			helps.AppendAPIResponseChunk(ctx, e.cfg, rawLine)
+		})
+		var eventName helps.CodexSSEEventName
+		fail := func(errEvent error) {
+			helps.RecordAPIResponseError(ctx, e.cfg, errEvent)
+			reporter.PublishFailure(ctx, errEvent)
+			sendError(errEvent)
+		}
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+			if eventName.Observe(line) {
+				fail(newCodexErrorEventNameStreamError())
+				return
+			}
 			if !bytes.HasPrefix(line, dataTag) {
 				continue
 			}
 			eventData := bytes.TrimSpace(line[len(dataTag):])
 			reporter.ObserveResponseModel(eventData)
 			if errEvent, _, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
-				helps.RecordAPIResponseError(ctx, e.cfg, errEvent)
-				reporter.PublishFailure(ctx, errEvent)
-				sendError(errEvent)
+				fail(errEvent)
+				return
+			}
+			if eventName.IsError() {
+				fail(newCodexErrorEventNameStreamError())
 				return
 			}
 			switch ojson.GetBytesNoCopy(eventData, "type").String() {
@@ -326,6 +357,12 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 					return
 				}
 			case "response.completed":
+				if errTail := codexTerminalEventTailErr(scanner, &eventName); errTail != nil {
+					if ctx.Err() == nil {
+						fail(errTail)
+					}
+					return
+				}
 				if detail, ok := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); ok {
 					reporter.Publish(ctx, detail)
 				}

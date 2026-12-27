@@ -76,6 +76,18 @@ FIXED = b'event: error\ndata: {"type":"error","message":"Inference unavailable"}
 FIXED_MESSAGES = (b'event: error\ndata: {"type":"error","error":{"type":"api_error",'
                   b'"message":"Inference unavailable"}}\n\n')
 OFFSPEC_TEXT = b"standin off-spec error text"
+# Run as the hub's user: stdin to argv[1], 0600, through a temporary name of its own created exclusively.
+WRITE_0600 = r"""
+import os, secrets, sys
+path, text = sys.argv[1], sys.stdin.read()
+tmp = "%s.%s.tmp" % (path, secrets.token_hex(8))
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w") as handle:
+    handle.write(text)
+    handle.flush()
+    os.fsync(handle.fileno())
+os.replace(tmp, path)
+"""
 
 
 class Proof:
@@ -85,12 +97,15 @@ class Proof:
         self.rows = []
         self.procs = {}
         self.hub_uid = pwd.getpwnam("hub").pw_uid
+        self.hub_gid = pwd.getpwnam("hub").pw_gid
         self.env = {
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root",
             "CENTRAL_HUB_DATA_DIR": self.data, "CENTRAL_HUB_USER": "hub",
             "CENTRAL_HUB_MANAGEMENT_SECRET": SECRET, "CENTRAL_HUB_OUTSIDE_MODELS": MODEL,
             "CENTRAL_HUB_DOOR_ROUTES": json.dumps(ROUTES), "CENTRAL_HUB_PUBLIC_URL": "http://127.0.0.1:%d" % DOOR,
             "SSL_CERT_FILE": os.path.join(work, "ca-bundle.pem"),
+            # The stand-in runs on loopback: the egress guard lets its one name reach it (443 only).
+            "CENTRAL_HUB_EGRESS_LOOPBACK_HOSTS": STANDIN,
         }
 
     # ---- records ------------------------------------------------------------------
@@ -219,13 +234,12 @@ class Proof:
         self.stop("central")
 
     def enroll(self, shape):
-        """Save the enrollment the way the door does: outside.json, 0600, the hub's user."""
-        path = os.path.join(self.data, "outside.json")
-        with open(path + ".tmp", "w") as handle:
-            json.dump({"shape": shape, "base-url": BASES[shape], "api-key": OUTSIDE_KEY}, handle)
-        os.chmod(path + ".tmp", 0o600)
-        os.chown(path + ".tmp", self.hub_uid, self.hub_uid)
-        os.replace(path + ".tmp", path)
+        """Save the enrollment the way the door does: outside.json, 0600, written by the hub's user itself. Root
+        never writes in the folder the hub's user holds: a name planted there would redirect its write."""
+        as_hub = {"user": self.hub_uid, "group": self.hub_gid, "extra_groups": []} if os.getuid() == 0 else {}
+        subprocess.run([sys.executable, "-I", "-c", WRITE_0600, os.path.join(self.data, "outside.json")],
+                       input=json.dumps({"shape": shape, "base-url": BASES[shape], "api-key": OUTSIDE_KEY}),
+                       text=True, check=True, timeout=60, **as_hub)
 
     def admin(self, *args, stdin=None):
         out = subprocess.run([os.path.join(FOLDER, "admin.sh"), *args], env=self.env, input=stdin,

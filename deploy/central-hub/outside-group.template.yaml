@@ -15,3 +15,7 @@ api-keys:
       models: @OUTSIDE_MODELS@
       keys:
         - api-key: @OUTSIDE_API_KEY@
+          # Every connection the hub makes for this group (each redirect, each new DNS
+          # answer) goes through the door's egress guard on loopback, which holds it
+          # to the enrollment's rule: https on 443 to public addresses only.
+          proxy-url: @OUTSIDE_PROXY@
