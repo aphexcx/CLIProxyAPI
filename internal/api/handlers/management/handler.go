@@ -66,6 +66,9 @@ type Handler struct {
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	// targetFileMu keeps the removal of a credential out of the time between a targeted
+	// sign-in's look for its credential and the end of its write. Take it before siwcCommitMu.
+	targetFileMu sync.Mutex
 	// claudeResetSpends is the clock banked-reset spends are judged on; the
 	// ledger journals it opens are shared per ledger path (cp-g33).
 	claudeResetSpends claudeResetSpendLedger

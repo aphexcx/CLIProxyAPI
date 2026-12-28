@@ -150,6 +150,8 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	if all := c.Query("all"); all == "true" || all == "1" || all == "*" {
+		h.targetFileMu.Lock()
+		defer h.targetFileMu.Unlock()
 		authDir := h.currentHandlerAuthDir()
 		entries, err := os.ReadDir(authDir)
 		if err != nil {
@@ -211,6 +213,8 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "invalid name"})
 		return
 	}
+	h.targetFileMu.Lock()
+	defer h.targetFileMu.Unlock()
 	if len(names) == 1 {
 		if _, status, errDelete := h.deleteAuthFileByName(ctx, names[0]); errDelete != nil {
 			c.JSON(status, gin.H{"error": errDelete.Error()})
