@@ -305,6 +305,19 @@ routing:
     # Retry rounds that need no wait remain controlled by request-retry.
     max-retry-interval: 30
 
+    # When the connect to Anthropic's own address is refused, nothing has been sent and
+    # the credential is not at fault. The request pauses and asks again on the same
+    # credential, connect-tries further times. The first pause is connect-pause-ms, each
+    # next one is twice as long, and each is drawn at random between half and one and a
+    # half of its length. All such pauses of one request together stay within
+    # connect-wait-max-ms. After that the request tries at most two further credentials
+    # and starts no further retry round for this error. Every other error is untouched.
+    # The values shown are the defaults. Zero in any one of the three switches all of
+    # this off, the bound on further credentials included.
+    connect-tries: 3
+    connect-pause-ms: 500
+    connect-wait-max-ms: 8000
+
   cooldown:
     # When true, disable auth/model cooldown scheduling globally (prevents blackout windows after failure states).
     # A credential/provider disable-cooling value, when present, overrides this global value.

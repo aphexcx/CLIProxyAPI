@@ -186,7 +186,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
 	for homeAuthCount := 1; ; homeAuthCount++ {
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+		if (maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials) || connectRefusalEndsWalk(ctx) {
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 				if isCredentialTerminatedError(preferredErr) {
@@ -511,6 +511,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				}
 			}
 			if errExecute != nil {
+				noteConnectRefusal(ctx, errExecute)
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
 				warnLogUpstreamFailure(execCtx, entry, selection.Provider, upstreamModel, preparedAuth, durationHomeExec, errExecute)
 			}
