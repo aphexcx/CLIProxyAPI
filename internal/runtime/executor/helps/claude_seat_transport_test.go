@@ -508,6 +508,7 @@ func TestClaudeSeatCallNotOutWholeIsSentOnceMore(t *testing.T) {
 	}{
 		// net/http calls a small call written while it is still in its buffer.
 		"small, nothing out":      {"two", 0},
+		"small, only its headers": {"two", 1},
 		"large, nothing out":      {largeSeatCall, 0},
 		"large, only its headers": {largeSeatCall, 1},
 		"large, some of its body": {largeSeatCall, 2},
@@ -600,7 +601,7 @@ func TestClaudeSeatUnreadableIdleTimeWarnsOnce(t *testing.T) {
 }
 
 func TestClaudeSeatIsNotAskedAgain(t *testing.T) {
-	t.Run("more than once", func(t *testing.T) {
+	t.Run("when the second send fails too", func(t *testing.T) {
 		u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
 			if n > 1 {
 				hangUp(w)
