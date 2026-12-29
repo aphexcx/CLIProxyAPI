@@ -126,6 +126,8 @@ func buildV8Paths() []configPath {
 		{"force-model-prefix", "routing.force-model-prefix"},
 		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
 		{"max-retry-interval", "routing.retry.max-retry-interval"},
+		{"connect-tries", "routing.retry.connect-tries"}, {"connect-pause-ms", "routing.retry.connect-pause-ms"},
+		{"connect-wait-max-ms", "routing.retry.connect-wait-max-ms"},
 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
 		{"cooldown-status-code", "routing.cooldown.status-code"},
