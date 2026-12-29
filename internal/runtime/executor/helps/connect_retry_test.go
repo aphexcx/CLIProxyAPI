@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -107,6 +108,50 @@ func TestDoClaudeWithConnectRetryAnswersAfterRefusedDials(t *testing.T) {
 		if string(answer) != "answered" || !bytes.Equal(got, body) || len(dialer.at) != refusals+1 {
 			t.Fatalf("%d refused dials: answer %q, upstream got %q, %d dials", refusals, answer, got, len(dialer.at))
 		}
+	}
+}
+
+// Once a hop was answered, here with a redirect, the request has gone out: a dial
+// refused after it ends the send, and the request leaves once.
+func TestDoClaudeWithConnectRetrySendsOnceWhenARedirectHopIsRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		first int // the first dial that stands; from there every other one does
+		dials int
+	}{
+		{name: "the first dial stands", first: 1, dials: 2},
+		{name: "a further try stands", first: 2, dials: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Redirect(w, r, "/v1/messages/moved", http.StatusTemporaryRedirect)
+			}))
+			certificate := newResumptionTestCertificateAt(t, time.Now())
+			roots := x509.NewCertPool()
+			roots.AddCert(certificate.Leaf)
+			server.TLS = &gotls.Config{Certificates: []gotls.Certificate{certificate}}
+			server.StartTLS()
+			defer server.Close()
+			dialer := &refusingDialer{}
+			dialer.dial = func(ctx context.Context) (net.Conn, error) {
+				if len(dialer.at)%2 != tt.first%2 {
+					return nil, refusedDial()
+				}
+				return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+			}
+			client := &http.Client{Transport: newClaudeCodeRoundTripperForDialerAndRoots(dialer, roots)}
+			one := 1
+
+			_, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, []byte(`{"model":"claude-opus-5-6"}`)), &config.Config{ConnectPauseMS: &one})
+			if requests.Load() != 1 || len(dialer.at) != tt.dials {
+				t.Errorf("%d requests left over %d dials, want 1 over %d", requests.Load(), len(dialer.at), tt.dials)
+			}
+			if !errors.Is(errDo, syscall.ECONNREFUSED) || cliproxyexecutor.IsConnectRefusalSpent(errDo) {
+				t.Errorf("error = %v (marked as spent: %t), want the refused connect as it came", errDo, cliproxyexecutor.IsConnectRefusalSpent(errDo))
+			}
+		})
 	}
 }
 

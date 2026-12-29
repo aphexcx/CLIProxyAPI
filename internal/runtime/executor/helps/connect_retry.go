@@ -19,18 +19,25 @@ import (
 // is refused, nothing has been sent and the refusal says nothing about the
 // credential, so it pauses and asks again on the same one instead of moving the
 // conversation to another. Every other failure, and a refusal by any other
-// upstream or by the credential's proxy, is returned as it came.
+// upstream or by the credential's proxy, is returned as it came. So is a refusal
+// after an answered hop, on a redirect: the request has gone out by then.
 //
 // It pauses above the client, so a pause never counts against a credential
 // group's own first-byte timeout.
-func DoClaudeWithConnectRetry(client httptransport.Doer, req *http.Request, cfg *config.Config) (*http.Response, error) {
-	resp, errDo := httptransport.Do(client, req)
+func DoClaudeWithConnectRetry(client *http.Client, req *http.Request, cfg *config.Config) (*http.Response, error) {
 	policy := cfg.EffectiveConnectRetry()
 	if policy.Tries <= 0 || !IsAnthropicUpstreamURL(req.URL) {
-		return resp, errDo
+		return httptransport.Do(client, req)
 	}
+	hops := &answeredHops{base: client.Transport}
+	if hops.base == nil {
+		hops.base = http.DefaultTransport
+	}
+	watched := *client
+	watched.Transport = hops
+	resp, errDo := httptransport.Do(&watched, req)
 	ctx := cliproxyexecutor.WithConnectWaitBudget(req.Context())
-	for try, pause := 1, policy.Pause; upstreamRefusedConnect(errDo); try, pause = try+1, pause*2 {
+	for try, pause := 1, policy.Pause; !hops.answered && upstreamRefusedConnect(errDo); try, pause = try+1, pause*2 {
 		// Between half and one and a half of the pause, so that requests refused
 		// together do not come back together.
 		wait := pause/2 + rand.N(pause+1)
@@ -48,9 +55,25 @@ func DoClaudeWithConnectRetry(client httptransport.Doer, req *http.Request, cfg 
 			}
 			req.Body = body
 		}
-		resp, errDo = httptransport.Do(client, req)
+		resp, errDo = httptransport.Do(&watched, req)
 	}
 	return resp, errDo
+}
+
+// answeredHops records whether any hop of one call was answered. The client
+// follows a redirect by itself and returns only the last hop's error, which
+// does not tell that an earlier hop had already sent the request.
+type answeredHops struct {
+	base     http.RoundTripper
+	answered bool
+}
+
+func (t *answeredHops) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, errRoundTrip := t.base.RoundTrip(req)
+	if errRoundTrip == nil {
+		t.answered = true
+	}
+	return resp, errRoundTrip
 }
 
 // upstreamRefusedConnect reports whether err is a connect that the upstream's own
