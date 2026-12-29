@@ -230,10 +230,10 @@ func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyaut
 // the caller keeps its historical transport.
 func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth, build func() (*http.Transport, error)) (*http.Transport, bool) {
 	settings, enabled := resolveProxyPoolSettings(auth)
-	claudeSeat := false
+	claudeSeat, defaultIdle := false, proxyPoolDefaultIdleConnTimeout
 	if !enabled && kind == proxyPoolKindClaudeCode {
 		settings, enabled = claudeSeatPoolSettings(cfg, auth)
-		claudeSeat = enabled
+		claudeSeat, defaultIdle = enabled, claudeSeatIdleConnTimeout
 	}
 	if !enabled {
 		return nil, false
@@ -252,7 +252,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 			return nil, false
 		}
 	}
-	idle := proxyPoolDefaultIdleConnTimeout
+	idle := defaultIdle
 	invalidIdle := ""
 	if raw := strings.TrimSpace(settings.IdleConnTimeout); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil {
@@ -313,7 +313,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 			return nil, fmt.Errorf("build returned no transport")
 		}
 		if invalidIdle != "" {
-			log.Warnf("proxy connection pool: invalid idle-conn-timeout %q, using %s", invalidIdle, proxyPoolDefaultIdleConnTimeout)
+			log.Warnf("proxy connection pool: invalid idle-conn-timeout %q, using %s", invalidIdle, defaultIdle)
 		}
 		tr.IdleConnTimeout = idle
 		tr.MaxIdleConnsPerHost = max

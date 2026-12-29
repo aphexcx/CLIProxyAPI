@@ -5,18 +5,23 @@ import (
 	gotls "crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 const (
@@ -274,6 +279,14 @@ func writeSeatStream(w http.ResponseWriter) {
 	w.(http.Flusher).Flush()
 }
 
+// awaitHangUp holds the answer open until the client's side ends the connection. It
+// then aborts: a handler that returns would end the answer properly, and the client
+// could still read that end before its own close.
+func awaitHangUp(r *http.Request) {
+	<-r.Context().Done()
+	panic(http.ErrAbortHandler)
+}
+
 func hangUp(w http.ResponseWriter) {
 	conn, _, errHijack := w.(http.Hijacker).Hijack()
 	if errHijack == nil {
@@ -327,7 +340,7 @@ func TestClaudeSeatReadingOnIsBounded(t *testing.T) {
 	t.Run("time", func(t *testing.T) {
 		u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 			writeSeatStream(w)
-			<-r.Context().Done()
+			awaitHangUp(r)
 		})
 		u.rt.drainTimeout = 20 * time.Millisecond
 		u.stream(context.Background(), "one")
@@ -338,7 +351,7 @@ func TestClaudeSeatReadingOnIsBounded(t *testing.T) {
 			writeSeatStream(w)
 			_, _ = w.Write(make([]byte, claudeSeatDrainBytes+1))
 			w.(http.Flusher).Flush()
-			<-r.Context().Done()
+			awaitHangUp(r)
 		})
 		u.rt.drainTimeout = seatFailSafe
 		u.stream(context.Background(), "one")
@@ -352,7 +365,7 @@ func TestClaudeSeatCancelledAnswerIsClosedAtOnce(t *testing.T) {
 	u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, seatStreamHead)
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		awaitHangUp(r)
 	})
 	u.rt.drainTimeout = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
@@ -375,7 +388,7 @@ func TestClaudeSeatCloseEndsAWaitingRead(t *testing.T) {
 	u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, seatStreamHead)
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		awaitHangUp(r)
 	})
 	u.rt.drainTimeout = time.Hour
 	resp, errSend := u.send(context.Background(), "one")
@@ -425,6 +438,96 @@ func TestClaudeSeatDeadKeptConnectionIsAskedOnceMore(t *testing.T) {
 	u.wantSettled("closed")
 	u.wantSettled("kept")
 	u.wantCounts(2, "one", "two", "two")
+}
+
+// A far side that closed one of a seat's idle connections has as a rule closed the
+// others too. The call must not be handed the next dead one.
+func TestClaudeSeatWithSeveralDeadConnectionsDialsAnew(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		old = map[string]bool{}
+	)
+	both := make(chan struct{})
+	u := newSeatUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		if n > 2 {
+			mu.Lock()
+			dead := old[r.RemoteAddr]
+			mu.Unlock()
+			if dead {
+				hangUp(w)
+				return
+			}
+			writeSeatStream(w)
+			return
+		}
+		mu.Lock()
+		old[r.RemoteAddr] = true
+		if len(old) == 2 {
+			close(both)
+		}
+		mu.Unlock()
+		<-both // two calls under way at once need two connections
+		writeSeatStream(w)
+	})
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Go(func() { u.stream(context.Background(), "early") })
+	}
+	calls.Wait()
+	u.wantSettled("kept")
+	u.wantSettled("kept")
+	u.stream(context.Background(), "late")
+	u.wantCounts(3, "early", "early", "late", "late")
+}
+
+// Every condition of the second send by itself.
+func TestKeptConnWatchWasDead(t *testing.T) {
+	closedIdle := errors.New("http: server closed idle connection")
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	brokenPipe := fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)})
+	now, longAgo := time.Now(), time.Now().Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		watch *keptConnWatch
+		err   error
+		want  bool
+	}{
+		"closed idle connection":            {&keptConnWatch{reused: true, sentAt: now}, closedIdle, true},
+		"end of file":                       {&keptConnWatch{reused: true, sentAt: now}, fmt.Errorf("read: %w", io.EOF), true},
+		"reset":                             {&keptConnWatch{reused: true, sentAt: now}, reset, true},
+		"broken pipe, request not whole":    {&keptConnWatch{reused: true}, brokenPipe, true},
+		"new connection":                    {&keptConnWatch{sentAt: now}, io.EOF, false},
+		"answer had begun":                  {&keptConnWatch{reused: true, answered: true, sentAt: now}, io.EOF, false},
+		"long after the request went out":   {&keptConnWatch{reused: true, sentAt: longAgo}, io.EOF, false},
+		"the network gave up on the peer":   {&keptConnWatch{reused: true, sentAt: now}, syscall.ETIMEDOUT, false},
+		"a limit of the caller ran out":     {&keptConnWatch{reused: true, sentAt: now}, context.DeadlineExceeded, false},
+		"an answer that is no HTTP message": {&keptConnWatch{reused: true, sentAt: now}, errors.New("malformed HTTP response"), false},
+	} {
+		if got := tc.watch.wasDead(tc.err, claudeSeatResendWindow); got != tc.want {
+			t.Errorf("%s: wasDead = %t, want %t", name, got, tc.want)
+		}
+	}
+}
+
+func TestClaudeSeatUnreadableIdleTimeWarnsOnce(t *testing.T) {
+	ResetProxyTransports()
+	t.Cleanup(ResetProxyTransports)
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+	cfg := seatPoolConfig(&config.ProxyConnectionPoolConfig{IdleConnTimeout: "sixty"})
+	for range 3 {
+		if idle := seatPoolFor(t, cfg, claudeOAuthSeat("s")).IdleConnTimeout; idle != claudeSeatIdleConnTimeout {
+			t.Fatalf("idle time = %s, want %s", idle, claudeSeatIdleConnTimeout)
+		}
+	}
+	var warnings []string
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == log.WarnLevel {
+			warnings = append(warnings, entry.Message)
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `"sixty", using 1m0s`) {
+		t.Fatalf("warnings = %q, want one that names the value and the seat default", warnings)
+	}
 }
 
 func TestClaudeSeatIsNotAskedAgain(t *testing.T) {

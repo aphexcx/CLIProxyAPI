@@ -44,35 +44,31 @@ const (
 	claudeSeatResendWindow = 2 * time.Second
 )
 
-// claudeSeatPoolSettings returns the pool of a Claude OAuth seat, every field set.
-// It reports false when the pool is switched off, when the credential is no Claude
-// OAuth seat, and when it carries a connection-pool block of its own.
+// claudeSeatPoolSettings returns the pool of a Claude OAuth seat. An empty or
+// unreadable idle time stays as it is: pooledTransport puts the seat's default in
+// its place, and warns once. It reports false when the pool is switched off, when
+// the credential is no Claude OAuth seat, and when it carries a connection-pool
+// block of its own.
 func claudeSeatPoolSettings(cfg *config.Config, auth *cliproxyauth.Auth) (config.ProxyConnectionPoolConfig, bool) {
 	if auth == nil || auth.ProxyConnectionPool != nil || auth.AuthKind() != cliproxyauth.AuthKindOAuth ||
 		!strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
 		return config.ProxyConnectionPoolConfig{}, false
 	}
-	idle, maxIdle := claudeSeatIdleConnTimeout, claudeSeatMaxIdleConns
+	idle, maxIdle := "", claudeSeatMaxIdleConns
 	if cfg != nil && cfg.Claude.OAuthConnectionPool != nil {
 		pool := cfg.Claude.OAuthConnectionPool
 		if pool.Enabled != nil && !*pool.Enabled {
 			return config.ProxyConnectionPoolConfig{}, false
 		}
-		if raw := strings.TrimSpace(pool.IdleConnTimeout); raw != "" {
-			if parsed, errParse := time.ParseDuration(raw); errParse == nil {
-				idle = parsed
-			} else {
-				log.Warnf("claude.oauth-connection-pool: invalid idle-conn-timeout %q, using %s", raw, idle)
-			}
-		}
+		idle = strings.TrimSpace(pool.IdleConnTimeout)
 		if pool.MaxIdleConnsPerHost != nil {
 			maxIdle = *pool.MaxIdleConnsPerHost
 		}
 	}
-	if idle <= 0 || maxIdle <= 0 {
+	if parsed, errParse := time.ParseDuration(idle); (errParse == nil && parsed <= 0) || maxIdle <= 0 {
 		return config.ProxyConnectionPoolConfig{}, false
 	}
-	return config.ProxyConnectionPoolConfig{IdleConnTimeout: idle.String(), MaxIdleConnsPerHost: &maxIdle}, true
+	return config.ProxyConnectionPoolConfig{IdleConnTimeout: idle, MaxIdleConnsPerHost: &maxIdle}, true
 }
 
 // claudeSeatRoundTripper sends a seat's calls over the seat's pool. It gives the
@@ -103,9 +99,10 @@ func (rt *claudeSeatRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	ctx, detach, release := NewDetachableContext(req.Context())
 	watch := &keptConnWatch{}
 	resp, errSend := rt.pool.RoundTrip(req.WithContext(watch.trace(ctx)))
-	if errSend != nil && ctx.Err() == nil && watch.wasDead(errSend, rt.resendWindow) {
+	// The caller's own context is asked: its cancel reaches ctx a moment later.
+	if errSend != nil && req.Context().Err() == nil && watch.wasDead(errSend, rt.resendWindow) {
 		if again := rewoundRequest(ctx, req); again != nil {
-			log.Infof("claude seat: the kept connection was closed by the far side (%v), sending the call once more on a new one", errSend)
+			LogWithRequestID(ctx).Infof("claude seat: the kept connection was closed by the far side (%v), sending the call once more on a new one", errSend)
 			// The seat's other idle connections are as old: let them go too, so
 			// that this try dials.
 			rt.pool.CloseIdleConnections()

@@ -204,6 +204,7 @@ func TestNewDetachableContext_HTTPErrorsMatchParent(t *testing.T) {
 		}
 		if !inBody {
 			end()
+			<-ctx.Done() // the cancel is forwarded from a goroutine of its own
 			resp, errRoundTrip := transport.RoundTrip(req)
 			if errRoundTrip == nil {
 				_ = resp.Body.Close()
