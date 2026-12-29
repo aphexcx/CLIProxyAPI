@@ -145,6 +145,11 @@ type ClaudeConfig struct {
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
 	// Nil defaults to true to match native Claude Code.
 	OAuthIncludeCreateAPIKey *bool `yaml:"oauth-include-create-api-key,omitempty" json:"oauth-include-create-api-key,omitempty"`
+	// OAuthConnectionPool sets the connections every Claude OAuth seat keeps to
+	// api.anthropic.com between calls, in a pool of that seat alone. Unset keeps
+	// them with the defaults: 60s idle, 8 idle connections a seat. A zero in either
+	// number, or enabled: false, switches it off, and every call dials.
+	OAuthConnectionPool *ProxyConnectionPoolConfig `yaml:"oauth-connection-pool,omitempty" json:"oauth-connection-pool,omitempty"`
 	// Cloak configures provider-wide defaults for cloaked Claude requests
 	// (such as entrypoint flavor and optional top-level system-prompt prefix).
 	// Per-credential auth attributes and per-key cloak blocks override these values.
@@ -296,8 +301,9 @@ type DevinConfig struct {
 // ProxyConnectionPoolConfig configures upstream connection reuse for one api-key
 // credential (group level or per key).
 //
-// Pools are per credential: two API keys never share a connection, and OAuth
-// credentials are not poolable at all (Antigravity keeps its own switch). The
+// Pools are per credential: two API keys never share a connection, and an OAuth
+// credential is not poolable by this block (Antigravity keeps its own switch, and
+// Claude OAuth seats have ClaudeConfig.OAuthConnectionPool). The
 // transport cache is bounded, so a deployment with very many keys degrades to the
 // historical one-transport-per-request behavior instead of growing without limit.
 type ProxyConnectionPoolConfig struct {

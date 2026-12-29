@@ -250,6 +250,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.UpstreamRequestCompression != newCfg.Claude.UpstreamRequestCompression {
 		changes = append(changes, fmt.Sprintf("claude.upstream-request-compression: %t -> %t", oldCfg.Claude.UpstreamRequestCompression, newCfg.Claude.UpstreamRequestCompression))
 	}
+	changes = appendConnectionPoolChanges(changes, "claude.oauth-connection-pool", oldCfg.Claude.OAuthConnectionPool, newCfg.Claude.OAuthConnectionPool)
 	if strings.TrimSpace(oldCfg.Claude.Cloak.Entrypoint) != strings.TrimSpace(newCfg.Claude.Cloak.Entrypoint) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.entrypoint: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.Entrypoint), displayOptionalValue(newCfg.Claude.Cloak.Entrypoint)))
 	}

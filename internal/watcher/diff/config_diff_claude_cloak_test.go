@@ -76,6 +76,20 @@ func TestDiffConfigs_ClaudeCloakOptions(t *testing.T) {
 	}
 }
 
+func TestDiffConfigs_ClaudeOAuthConnectionPool(t *testing.T) {
+	zero := 0
+	newCfg := &config.Config{Claude: config.ClaudeConfig{OAuthConnectionPool: &config.ProxyConnectionPoolConfig{IdleConnTimeout: "30s", MaxIdleConnsPerHost: &zero}}}
+	joined := strings.Join(BuildConfigChangeDetails(&config.Config{}, newCfg), "\n")
+	for _, want := range []string{
+		`claude.oauth-connection-pool.idle-conn-timeout: "" -> "30s"`,
+		"claude.oauth-connection-pool.max-idle-conns-per-host: ",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("BuildConfigChangeDetails() missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
 func TestDiffConfigs_ClaudeUpstreamRequestCompression(t *testing.T) {
 	oldCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: false}}
 	newCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}

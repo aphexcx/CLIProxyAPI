@@ -28,6 +28,20 @@ func NewOrderedRequestConn(conn net.Conn, order RequestHeaderOrder) net.Conn {
 	return &orderedRequestConn{Conn: conn, order: order}
 }
 
+// WriteFailed reports whether a write on conn, a connection NewOrderedRequestConn
+// returned, has failed, so that the request it belonged to did not go out whole.
+// net/http's WroteRequest trace alone does not tell: it comes before the last bytes
+// leave net/http's buffer.
+func WriteFailed(conn net.Conn) bool {
+	c, ok := conn.(*orderedRequestConn)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeFailed
+}
+
 type orderedRequestConn struct {
 	net.Conn
 	order RequestHeaderOrder
@@ -36,11 +50,13 @@ type orderedRequestConn struct {
 	header        []byte
 	bodyRemaining int64
 	chunked       *chunkedRequestTracker
+	writeFailed   bool
 }
 
-func (c *orderedRequestConn) Write(p []byte) (int, error) {
+func (c *orderedRequestConn) Write(p []byte) (_ int, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer func() { c.writeFailed = c.writeFailed || err != nil }()
 
 	originalLength := len(p)
 	consumed := 0
