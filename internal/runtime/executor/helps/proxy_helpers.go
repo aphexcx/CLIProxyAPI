@@ -221,6 +221,7 @@ func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyaut
 	// deliberately no global switch: pooling one api key must never change the
 	// transport lifecycle of another provider or OAuth identity. Without the
 	// block every request keeps the historical behavior of a fresh transport.
+	// Claude OAuth seats have their own pool, for the Claude Code transport only.
 	return buildProxyTransport(proxyURL)
 }
 
@@ -229,6 +230,11 @@ func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyaut
 // the caller keeps its historical transport.
 func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth, build func() (*http.Transport, error)) (*http.Transport, bool) {
 	settings, enabled := resolveProxyPoolSettings(auth)
+	claudeSeat := false
+	if !enabled && kind == proxyPoolKindClaudeCode {
+		settings, enabled = claudeSeatPoolSettings(cfg, auth)
+		claudeSeat = enabled
+	}
 	if !enabled {
 		return nil, false
 	}
@@ -290,6 +296,11 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 		proxyPoolFence.RLock()
 		defer proxyPoolFence.RUnlock()
 		if cfg.ProxyPoolGeneration != proxyPoolFence.current[cfg.ProxyPoolPublisher] {
+			if claudeSeat {
+				// The shared transport keeps the seat's Connection: keep-alive
+				// header; unpooledTransport would send close in its place.
+				return nil, false
+			}
 			return unpooledTransport(build), true
 		}
 	}

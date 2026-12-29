@@ -357,7 +357,8 @@ func claudeCodeDialer(proxyURL string) proxy.Dialer {
 }
 
 // pooledClaudeCodeTransport returns the credential-scoped Claude Code uTLS transport
-// when the credential opted into pooling, or nil so the caller keeps the historical
+// when the credential has a pool (an API key that opted in, or a Claude OAuth seat
+// unless claude.oauth-connection-pool is off), or nil so the caller keeps the historical
 // shared per-proxy transport. Per credential pooling matters here because this
 // transport is otherwise shared by every key that uses the same proxy, which mixes
 // distinct identities on one connection and ignores the key's pool settings.
@@ -369,6 +370,19 @@ func pooledClaudeCodeTransport(proxyURL string, cfg *config.Config, auth *clipro
 		return nil
 	}
 	return tr
+}
+
+// claudeCodeRoundTripperFor returns what the credential's calls to Anthropic go out
+// on: a seat's kept connections, an API key's own pool, or shared.
+func claudeCodeRoundTripperFor(proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth, shared http.RoundTripper) http.RoundTripper {
+	transport := pooledClaudeCodeTransport(proxyURL, cfg, auth)
+	if transport == nil {
+		return shared
+	}
+	if _, seat := claudeSeatPoolSettings(cfg, auth); seat {
+		return newClaudeSeatRoundTripper(transport)
+	}
+	return transport
 }
 
 // newClaudeCodeRoundTripperForDialer builds the Claude Code transport on top
@@ -383,12 +397,12 @@ func newClaudeCodeRoundTripperForDialerAndRoots(dialer proxy.Dialer, roots *x509
 	// so resumption never crosses proxy boundaries.
 	sessionCache := tls.NewLRUClientSessionCache(claudeCodeSessionCacheCapacity)
 
-	// Default to short-lived connections (MaxIdleConnsPerHost < 0) so OAuth and
-	// unpooled API keys never park idle connections that intermediate NATs or
+	// Default to short-lived connections (MaxIdleConnsPerHost < 0) so credentials
+	// without a pool never park idle connections that intermediate NATs or
 	// transparent proxies may silently drop, while keeping DisableKeepAlives false
 	// so net/http does not overwrite the native Connection: keep-alive wire header.
-	// Credentials that explicitly opt into connection-pool override MaxIdleConnsPerHost
-	// and IdleConnTimeout in pooledTransport.
+	// Credentials with a pool (connection-pool on an API key, or a Claude OAuth seat)
+	// override MaxIdleConnsPerHost and IdleConnTimeout in pooledTransport.
 	transport := &http.Transport{
 		ForceAttemptHTTP2:   false,
 		MaxIdleConnsPerHost: -1,
@@ -528,10 +542,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		}
 		// The Anthropic path has its own TLS fingerprint, so it needs its own pool kind.
 		anthropicFn = func() http.RoundTripper {
-			if transport := pooledClaudeCodeTransport(proxyURL, cfg, auth); transport != nil {
-				return transport
-			}
-			return anthropicRT
+			return claudeCodeRoundTripperFor(proxyURL, cfg, auth, anthropicRT)
 		}
 	} else if ctxRoundTripper != nil {
 		chromeRT = ctxRoundTripper
@@ -546,10 +557,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 			return standardTransport
 		}
 		anthropicFn = func() http.RoundTripper {
-			if transport := pooledClaudeCodeTransport("", cfg, auth); transport != nil {
-				return transport
-			}
-			return anthropicRT
+			return claudeCodeRoundTripperFor("", cfg, auth, anthropicRT)
 		}
 	}
 

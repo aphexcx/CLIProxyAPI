@@ -330,7 +330,8 @@ requests:
   # Connection pooling has no global switch: it is enabled per api-key credential with
   # `connection-pool` on an api-keys entry (group level, overridable per key). See the
   # api-keys section below. OAuth credentials are never pooled by this setting;
-  # Antigravity keeps its own antigravity.connection-pool switch.
+  # Antigravity keeps its own antigravity.connection-pool switch, and Claude OAuth seats
+  # keep their connections by oauth.providers.claude.oauth-connection-pool.
 
   # Maximum time, in seconds, for upstream TLS handshakes made by the shared built-in
   # uTLS client. It applies to both the Claude Code Anthropic transport and the Chrome
@@ -1396,6 +1397,14 @@ oauth:
     #   # Include the org:create_api_key scope during new Claude OAuth logins (default: true).
     #   # Set to false to request only the five user:* scopes (note: claude.ai may require org:create_api_key).
     #   oauth-include-create-api-key: true
+    #   # Every Claude OAuth seat keeps its connections to api.anthropic.com between calls, in a pool
+    #   # of that seat alone, so most calls dial nothing. On by default with the two numbers below.
+    #   # A zero in either number, or enabled: false, switches it off: every call then dials.
+    #   # Keep idle-conn-timeout well under 300s: some networks drop a longer idle connection without
+    #   # a word, and the next call on it hangs until the client gives up.
+    #   oauth-connection-pool:
+    #     idle-conn-timeout: "60s"
+    #     max-idle-conns-per-host: 8
 
     # Codex provider behavior.
     # Per-account transport flags belong in the OAuth JSON file, not in this section:
