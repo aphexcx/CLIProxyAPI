@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +34,10 @@ const (
 	// never orders events in a passing run.
 	seatFailSafe = 10 * time.Second
 )
+
+// largeSeatCall does not fit in net/http's write buffer, as most calls of a seat do
+// not: it goes out in several writes.
+var largeSeatCall = strings.Repeat("large ", 4<<10)
 
 func claudeOAuthSeat(id string) *cliproxyauth.Auth {
 	return &cliproxyauth.Auth{
@@ -151,7 +156,8 @@ func TestClaudeSeatOwnPoolBlockWins(t *testing.T) {
 }
 
 // seatUpstream is a TLS stand-in for api.anthropic.com. It counts the dials and
-// the requests, and tells when a connection was given back or closed.
+// the requests that came in whole, and tells when a connection was given back or
+// closed.
 type seatUpstream struct {
 	t       *testing.T
 	rt      *claudeSeatRoundTripper
@@ -161,6 +167,7 @@ type seatUpstream struct {
 	dials  int
 	bodies []string
 	reused []bool
+	conns  []*seatConn
 }
 
 // newSeatUpstream serves every request with answer, which gets the number of the
@@ -173,7 +180,10 @@ func newSeatUpstream(t *testing.T, answer func(n int, w http.ResponseWriter, r *
 
 	u := &seatUpstream{t: t, settled: make(chan string, 16)}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, errBody := io.ReadAll(r.Body)
+		if errBody != nil {
+			return // cut off on the way: no model can work on it
+		}
 		u.mu.Lock()
 		u.bodies = append(u.bodies, string(body))
 		n := len(u.bodies)
@@ -194,7 +204,11 @@ func newSeatUpstream(t *testing.T, answer func(n int, w http.ResponseWriter, r *
 		if errDial != nil {
 			return nil, errDial
 		}
-		return &settlingConn{Conn: conn, closed: func() { u.settled <- "closed" }}, nil
+		kept := &seatConn{Conn: conn, closed: func() { u.settled <- "closed" }}
+		u.mu.Lock()
+		u.conns = append(u.conns, kept)
+		u.mu.Unlock()
+		return kept, nil
 	}), roots)
 	transport.IdleConnTimeout = claudeSeatIdleConnTimeout
 	transport.MaxIdleConnsPerHost = claudeSeatMaxIdleConns
@@ -203,15 +217,49 @@ func newSeatUpstream(t *testing.T, answer func(n int, w http.ResponseWriter, r *
 	return u
 }
 
-type settlingConn struct {
+type seatConn struct {
 	net.Conn
 	once   sync.Once
 	closed func()
+
+	mu   sync.Mutex
+	cut  bool
+	left int    // writes that still go through once cut
+	onto func() // called by the first write that does not
 }
 
-func (c *settlingConn) Close() error {
+func (c *seatConn) Close() error {
 	c.once.Do(c.closed)
 	return c.Conn.Close()
+}
+
+func (c *seatConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cut {
+		return c.Conn.Write(p)
+	}
+	if c.left > 0 {
+		c.left--
+		return c.Conn.Write(p)
+	}
+	if c.onto != nil {
+		c.onto()
+		c.onto = nil
+	}
+	return 0, &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)}
+}
+
+// cutAfter breaks every connection open now once it has written so many times
+// more. The call that goes out on it next is not out whole.
+func (u *seatUpstream) cutAfter(writes int, onto func()) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, c := range u.conns {
+		c.mu.Lock()
+		c.cut, c.left, c.onto = true, writes, onto
+		c.mu.Unlock()
+	}
 }
 
 func (u *seatUpstream) send(ctx context.Context, body string) (*http.Response, error) {
@@ -269,7 +317,7 @@ func (u *seatUpstream) wantCounts(dials int, bodies ...string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.dials != dials || strings.Join(u.bodies, "|") != strings.Join(bodies, "|") {
-		u.t.Fatalf("dials = %d, requests = %q (reused %v); want %d, %q", u.dials, u.bodies, u.reused, dials, bodies)
+		u.t.Fatalf("dials = %d, requests = %.12q (reused %v); want %d, %.12q", u.dials, u.bodies, u.reused, dials, bodies)
 	}
 }
 
@@ -422,51 +470,71 @@ func TestClaudeSeatCloseEndsAWaitingRead(t *testing.T) {
 	u.wantSettled("closed")
 }
 
-// The far side closes a kept connection in the moment the next call goes out on
-// it: that call is sent once more, whole, on a new connection.
-func TestClaudeSeatDeadKeptConnectionIsAskedOnceMore(t *testing.T) {
-	u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
-		if n == 2 {
-			hangUp(w)
-			return
-		}
-		writeSeatStream(w)
-	})
-	u.stream(context.Background(), "one")
-	u.wantSettled("kept")
-	u.stream(context.Background(), "two")
-	u.wantSettled("closed")
-	u.wantSettled("kept")
-	u.wantCounts(2, "one", "two", "two")
+// The far side takes a whole call off a kept connection, starts to work on it and
+// closes the connection at once, with no byte of an answer. The call has left and
+// may be paid for: it leaves once, and the caller gets the error.
+func TestClaudeSeatWholeCallLeavesOnce(t *testing.T) {
+	for name, body := range map[string]string{"small": "two", "large": largeSeatCall} {
+		t.Run(name, func(t *testing.T) {
+			var begun atomic.Int32
+			u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
+				if n == 1 {
+					writeSeatStream(w)
+					return
+				}
+				begun.Add(1)
+				hangUp(w)
+			})
+			u.stream(context.Background(), "one")
+			u.wantSettled("kept")
+			if resp, errSend := u.send(context.Background(), body); errSend == nil {
+				_ = resp.Body.Close()
+				t.Error("want the error of the closed connection")
+			}
+			if got := begun.Load(); got != 1 {
+				t.Errorf("the far side began to work on the call %d times, want once", got)
+			}
+			u.wantCounts(1, "one", body)
+		})
+	}
 }
 
-// A far side that closed one of a seat's idle connections has as a rule closed the
-// others too. The call must not be handed the next dead one.
+// A kept connection that breaks before the call is out whole has given the far side
+// nothing to work on: the call is sent once more, whole, on a new connection.
+func TestClaudeSeatCallNotOutWholeIsSentOnceMore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body   string
+		writes int
+	}{
+		// net/http calls a small call written while it is still in its buffer.
+		"small, nothing out":      {"two", 0},
+		"large, nothing out":      {largeSeatCall, 0},
+		"large, only its headers": {largeSeatCall, 1},
+		"large, some of its body": {largeSeatCall, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { writeSeatStream(w) })
+			u.stream(context.Background(), "one")
+			u.wantSettled("kept")
+			u.cutAfter(tc.writes, nil)
+			u.stream(context.Background(), tc.body)
+			u.wantSettled("closed")
+			u.wantSettled("kept")
+			u.wantCounts(2, "one", tc.body)
+		})
+	}
+}
+
+// When one of a seat's idle connections is dead, the others as a rule are too. The
+// second send must not be handed the next dead one.
 func TestClaudeSeatWithSeveralDeadConnectionsDialsAnew(t *testing.T) {
-	var (
-		mu  sync.Mutex
-		old = map[string]bool{}
-	)
-	both := make(chan struct{})
-	u := newSeatUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
-		if n > 2 {
-			mu.Lock()
-			dead := old[r.RemoteAddr]
-			mu.Unlock()
-			if dead {
-				hangUp(w)
-				return
-			}
-			writeSeatStream(w)
-			return
+	var early sync.WaitGroup
+	early.Add(2)
+	u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
+		if n <= 2 {
+			early.Done()
+			early.Wait() // two calls under way at once need two connections
 		}
-		mu.Lock()
-		old[r.RemoteAddr] = true
-		if len(old) == 2 {
-			close(both)
-		}
-		mu.Unlock()
-		<-both // two calls under way at once need two connections
 		writeSeatStream(w)
 	})
 	var calls sync.WaitGroup
@@ -476,34 +544,35 @@ func TestClaudeSeatWithSeveralDeadConnectionsDialsAnew(t *testing.T) {
 	calls.Wait()
 	u.wantSettled("kept")
 	u.wantSettled("kept")
+	u.cutAfter(0, nil)
 	u.stream(context.Background(), "late")
-	u.wantCounts(3, "early", "early", "late", "late")
+	u.wantCounts(3, "early", "early", "late")
 }
 
 // Every condition of the second send by itself.
-func TestKeptConnWatchWasDead(t *testing.T) {
+func TestKeptConnWatchBrokeBeforeWhole(t *testing.T) {
 	closedIdle := errors.New("http: server closed idle connection")
 	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
 	brokenPipe := fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)})
-	now, longAgo := time.Now(), time.Now().Add(-time.Hour)
 	for name, tc := range map[string]struct {
 		watch *keptConnWatch
 		err   error
 		want  bool
 	}{
-		"closed idle connection":            {&keptConnWatch{reused: true, sentAt: now}, closedIdle, true},
-		"end of file":                       {&keptConnWatch{reused: true, sentAt: now}, fmt.Errorf("read: %w", io.EOF), true},
-		"reset":                             {&keptConnWatch{reused: true, sentAt: now}, reset, true},
-		"broken pipe, request not whole":    {&keptConnWatch{reused: true}, brokenPipe, true},
-		"new connection":                    {&keptConnWatch{sentAt: now}, io.EOF, false},
-		"answer had begun":                  {&keptConnWatch{reused: true, answered: true, sentAt: now}, io.EOF, false},
-		"long after the request went out":   {&keptConnWatch{reused: true, sentAt: longAgo}, io.EOF, false},
-		"the network gave up on the peer":   {&keptConnWatch{reused: true, sentAt: now}, syscall.ETIMEDOUT, false},
-		"a limit of the caller ran out":     {&keptConnWatch{reused: true, sentAt: now}, context.DeadlineExceeded, false},
-		"an answer that is no HTTP message": {&keptConnWatch{reused: true, sentAt: now}, errors.New("malformed HTTP response"), false},
+		"closed idle connection":            {&keptConnWatch{reused: true}, closedIdle, true},
+		"end of file":                       {&keptConnWatch{reused: true}, fmt.Errorf("read: %w", io.EOF), true},
+		"reset":                             {&keptConnWatch{reused: true}, reset, true},
+		"broken pipe":                       {&keptConnWatch{reused: true}, brokenPipe, true},
+		"new connection":                    {&keptConnWatch{}, io.EOF, false},
+		"answer had begun":                  {&keptConnWatch{reused: true, answered: true}, io.EOF, false},
+		"the request was out whole":         {&keptConnWatch{reused: true, written: true}, io.EOF, false},
+		"out whole on a closed connection":  {&keptConnWatch{reused: true, written: true}, closedIdle, false},
+		"the network gave up on the peer":   {&keptConnWatch{reused: true}, syscall.ETIMEDOUT, false},
+		"a limit of the caller ran out":     {&keptConnWatch{reused: true}, context.DeadlineExceeded, false},
+		"an answer that is no HTTP message": {&keptConnWatch{reused: true}, errors.New("malformed HTTP response"), false},
 	} {
-		if got := tc.watch.wasDead(tc.err, claudeSeatResendWindow); got != tc.want {
-			t.Errorf("%s: wasDead = %t, want %t", name, got, tc.want)
+		if got := tc.watch.brokeBeforeWhole(tc.err); got != tc.want {
+			t.Errorf("%s: brokeBeforeWhole = %t, want %t", name, got, tc.want)
 		}
 	}
 }
@@ -541,10 +610,11 @@ func TestClaudeSeatIsNotAskedAgain(t *testing.T) {
 		})
 		u.stream(context.Background(), "one")
 		u.wantSettled("kept")
+		u.cutAfter(0, nil)
 		if _, errSend := u.send(context.Background(), "two"); errSend == nil {
-			t.Fatal("want the second refusal's error")
+			t.Fatal("want the second send's error")
 		}
-		u.wantCounts(2, "one", "two", "two")
+		u.wantCounts(2, "one", "two")
 	})
 	t.Run("on a new connection", func(t *testing.T) {
 		u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { hangUp(w) })
@@ -552,22 +622,6 @@ func TestClaudeSeatIsNotAskedAgain(t *testing.T) {
 			t.Fatal("want an error")
 		}
 		u.wantCounts(1, "one")
-	})
-	t.Run("when the far side took its time", func(t *testing.T) {
-		u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
-			if n == 2 {
-				hangUp(w)
-				return
-			}
-			writeSeatStream(w)
-		})
-		u.rt.resendWindow = -1
-		u.stream(context.Background(), "one")
-		u.wantSettled("kept")
-		if _, errSend := u.send(context.Background(), "two"); errSend == nil {
-			t.Fatal("want an error")
-		}
-		u.wantCounts(1, "one", "two")
 	})
 	t.Run("once the answer began", func(t *testing.T) {
 		u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
@@ -593,20 +647,28 @@ func TestClaudeSeatIsNotAskedAgain(t *testing.T) {
 		u.wantCounts(1, "one", "two")
 	})
 	t.Run("for a client that went away", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		u := newSeatUpstream(t, func(n int, w http.ResponseWriter, _ *http.Request) {
-			if n == 2 {
-				cancel()
-				hangUp(w)
-				return
-			}
-			writeSeatStream(w)
-		})
+		u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { writeSeatStream(w) })
 		u.stream(context.Background(), "one")
 		u.wantSettled("kept")
-		if _, errSend := u.send(ctx, "two"); errSend == nil {
+		caller := &leavingContext{Context: context.Background()}
+		u.cutAfter(0, func() { caller.left.Store(true) })
+		if _, errSend := u.send(caller, "two"); errSend == nil {
 			t.Fatal("want an error")
 		}
-		u.wantCounts(1, "one", "two")
+		u.wantCounts(1, "one")
 	})
+}
+
+// leavingContext is a caller's context in the moment after its cancel: Err tells of
+// it, and nothing that waits on Done has heard yet.
+type leavingContext struct {
+	context.Context
+	left atomic.Bool
+}
+
+func (c *leavingContext) Err() error {
+	if c.left.Load() {
+		return context.Canceled
+	}
+	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -36,12 +37,6 @@ const (
 	// answer is read on so that its connection can be kept.
 	claudeSeatDrainBytes   = 64 << 10
 	claudeSeatDrainTimeout = 3 * time.Second
-
-	// claudeSeatResendWindow is how soon after the whole request went out a kept
-	// connection must fail for the call to be sent once more. A connection that
-	// was dead already fails within a round trip; one that fails later may have
-	// carried a call the model has begun to work on.
-	claudeSeatResendWindow = 2 * time.Second
 )
 
 // claudeSeatPoolSettings returns the pool of a Claude OAuth seat. An empty or
@@ -74,15 +69,15 @@ func claudeSeatPoolSettings(cfg *config.Config, auth *cliproxyauth.Auth) (config
 // claudeSeatRoundTripper sends a seat's calls over the seat's pool. It gives the
 // connection of a finished answer back to the pool although the caller stops
 // reading at the last event, and it sends a call once more when the kept
-// connection it went out on turns out to be dead.
+// connection broke before the call was out whole. A call that is out whole is never
+// sent again: the model may have begun to work on it.
 type claudeSeatRoundTripper struct {
 	pool         *http.Transport
 	drainTimeout time.Duration
-	resendWindow time.Duration
 }
 
 func newClaudeSeatRoundTripper(pool *http.Transport) *claudeSeatRoundTripper {
-	return &claudeSeatRoundTripper{pool: pool, drainTimeout: claudeSeatDrainTimeout, resendWindow: claudeSeatResendWindow}
+	return &claudeSeatRoundTripper{pool: pool, drainTimeout: claudeSeatDrainTimeout}
 }
 
 // NewClaudeSeatRoundTripper returns the round tripper a pooled Claude OAuth seat
@@ -100,9 +95,9 @@ func (rt *claudeSeatRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	watch := &keptConnWatch{}
 	resp, errSend := rt.pool.RoundTrip(req.WithContext(watch.trace(ctx)))
 	// The caller's own context is asked: its cancel reaches ctx a moment later.
-	if errSend != nil && req.Context().Err() == nil && watch.wasDead(errSend, rt.resendWindow) {
+	if errSend != nil && req.Context().Err() == nil && watch.brokeBeforeWhole(errSend) {
 		if again := rewoundRequest(ctx, req); again != nil {
-			LogWithRequestID(ctx).Infof("claude seat: the kept connection was closed by the far side (%v), sending the call once more on a new one", errSend)
+			LogWithRequestID(ctx).Infof("claude seat: the kept connection broke before the call was out whole (%v), sending the call once more on a new one", errSend)
 			// The seat's other idle connections are as old: let them go too, so
 			// that this try dials.
 			rt.pool.CloseIdleConnections()
@@ -135,14 +130,14 @@ func rewoundRequest(ctx context.Context, req *http.Request) *http.Request {
 	return again
 }
 
-// keptConnWatch follows one send, to tell a kept connection that was dead before
-// the call from every other failure.
+// keptConnWatch follows one send, to tell a kept connection that broke before the
+// call was out whole from every other failure.
 type keptConnWatch struct {
 	mu       sync.Mutex
+	conn     net.Conn
 	reused   bool
 	answered bool
-	// sentAt is when the whole request was written; zero until then.
-	sentAt time.Time
+	written  bool // net/http is done with the request, its last bytes perhaps still in its buffer
 }
 
 func (w *keptConnWatch) trace(ctx context.Context) context.Context {
@@ -152,14 +147,12 @@ func (w *keptConnWatch) trace(ctx context.Context) context.Context {
 		GotConn: func(info httptrace.GotConnInfo) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.reused, w.answered, w.sentAt = info.Reused, false, time.Time{}
+			w.conn, w.reused, w.answered, w.written = info.Conn, info.Reused, false, false
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if info.Err == nil {
-				w.sentAt = time.Now()
-			}
+			w.written = info.Err == nil
 		},
 		GotFirstResponseByte: func() {
 			w.mu.Lock()
@@ -169,16 +162,15 @@ func (w *keptConnWatch) trace(ctx context.Context) context.Context {
 	})
 }
 
-// wasDead reports whether errSend is the end of a reused connection that brought
-// no byte of an answer, and came before the whole request was out or within window
-// of it. A far side that is only slow never matches: it closes nothing.
-func (w *keptConnWatch) wasDead(errSend error, window time.Duration) bool {
+// brokeBeforeWhole reports whether errSend is the end of a reused connection that
+// brought no byte of an answer and did not take the whole call. net/http returns a
+// closed connection's error only when its write loop has ended, so what went out is
+// settled by then.
+func (w *keptConnWatch) brokeBeforeWhole(errSend error) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.reused || w.answered || !isClosedConnError(errSend) {
-		return false
-	}
-	return w.sentAt.IsZero() || time.Since(w.sentAt) <= window
+	whole := w.written && !httpwire.WriteFailed(w.conn)
+	return w.reused && !w.answered && !whole && isClosedConnError(errSend)
 }
 
 func isClosedConnError(err error) bool {
