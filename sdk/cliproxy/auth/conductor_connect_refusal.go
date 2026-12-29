@@ -9,7 +9,8 @@ import (
 // maxFurtherCredentialsAfterRefusedConnect is how many further credentials a
 // request may try once its tries on one are spent on a refused connect. The
 // refusal is the line's and not the credential's, so a walk over all of them
-// would only ask the same line many more times.
+// would ask the same line many more times. The bound counts credentials of every
+// kind: after the third refused one an overflow group is not asked either.
 const maxFurtherCredentialsAfterRefusedConnect = 2
 
 type connectRefusalWalkContextKey struct{}

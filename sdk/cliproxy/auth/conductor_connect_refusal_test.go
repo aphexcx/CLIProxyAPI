@@ -8,9 +8,11 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -145,5 +147,72 @@ func TestSpentConnectRefusalBoundsTheHomeWalk(t *testing.T) {
 				t.Fatalf("attempts on %v, error %v, want three credentials and the refused connect", executor.calls, errCall)
 			}
 		})
+	}
+}
+
+// registerConnectRefusalAuths registers credentials with cooldowns switched on.
+func registerConnectRefusalAuths(t *testing.T, manager *Manager, provider, model string, count int, attributes map[string]string) []string {
+	t.Helper()
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%s-%d", provider, i)
+		registry.GetGlobalRegistry().RegisterClient(ids[i], provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(ids[i]) })
+		if _, errRegister := manager.Register(context.Background(), &Auth{ID: ids[i], Provider: provider, Attributes: attributes}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	return ids
+}
+
+// The line refused the connect, so no credential cools down for it: the next
+// request finds all of them ready.
+func TestSpentConnectRefusalCoolsNoCredential(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for kind, call := range connectRefusalCallKinds {
+		t.Run(kind, func(t *testing.T) {
+			provider, model := "connect-refusal-"+uuid.NewString(), "model-"+uuid.NewString()
+			executor := &connectRefusalExecutor{provider: provider, answers: []error{cliproxyexecutor.NewConnectRefusalSpentError(dialRefusedError())}}
+			manager := NewManager(nil, nil, nil)
+			manager.SetRetryConfig(1, 0, 0)
+			manager.RegisterExecutor(executor)
+			ids := registerConnectRefusalAuths(t, manager, provider, model, 3, nil)
+
+			if errCall := call(manager, provider, model); !errors.Is(errCall, syscall.ECONNREFUSED) || len(executor.calls) != 3 {
+				t.Fatalf("attempts on %v, error %v, want three and the refused connect", executor.calls, errCall)
+			}
+			for _, id := range ids {
+				auth, _ := manager.GetByID(id)
+				if blocked, _, _ := isAuthBlockedForModel(auth, model, time.Now()); blocked {
+					t.Fatalf("%s is blocked after a refused connect: %+v", id, auth.LastError)
+				}
+			}
+		})
+	}
+}
+
+// The failure of an outside credential is replaced by a fixed text, and the bound
+// on the walk holds for it all the same.
+func TestSpentConnectRefusalBoundsTheWalkOverOutsideCredentials(t *testing.T) {
+	for kind, call := range connectRefusalCallKinds {
+		for _, seats := range []int{1, 6} {
+			t.Run(fmt.Sprintf("%s/%d", kind, seats), func(t *testing.T) {
+				provider, model := "connect-refusal-"+uuid.NewString(), "model-"+uuid.NewString()
+				executor := &connectRefusalExecutor{provider: provider, answers: []error{cliproxyexecutor.NewConnectRefusalSpentError(dialRefusedError())}}
+				manager := NewManager(nil, nil, nil)
+				manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+				manager.SetRetryConfig(1, 0, 0)
+				manager.RegisterExecutor(executor)
+				registerConnectRefusalAuths(t, manager, provider, model, seats, map[string]string{OutsideAttribute: "true"})
+
+				errCall := call(manager, provider, model)
+				if len(executor.calls) != min(seats, 3) {
+					t.Fatalf("%d attempts on %v, want %d", len(executor.calls), executor.calls, min(seats, 3))
+				}
+				if errCall == nil || errors.Is(errCall, syscall.ECONNREFUSED) || errCall.Error() != "upstream request failed (status 502)" || statusCodeFromError(errCall) != http.StatusBadGateway {
+					t.Fatalf("error = %v, want only the fixed text and status", errCall)
+				}
+			})
+		}
 	}
 }

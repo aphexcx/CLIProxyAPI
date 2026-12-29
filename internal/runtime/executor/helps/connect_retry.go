@@ -55,7 +55,8 @@ func DoClaudeWithConnectRetry(client httptransport.Doer, req *http.Request, cfg 
 
 // upstreamRefusedConnect reports whether err is a connect that the upstream's own
 // address refused. Through a proxy the outermost operation names the proxy's part
-// ("proxyconnect", "socks connect") and the refusal is the proxy's.
+// ("proxyconnect", "socks connect"): the proxy itself refused, or a SOCKS proxy
+// reports in words that its own connect was refused. Neither is asked again here.
 func upstreamRefusedConnect(err error) bool {
 	var op *net.OpError
 	return errors.As(err, &op) && op.Op == "dial" && errors.Is(op, syscall.ECONNREFUSED)
