@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -30,6 +31,8 @@ func TestConnectRetrySettingsFollowAConfigReload(t *testing.T) {
 	if errRegister != nil {
 		t.Fatal(errRegister)
 	}
+	// A config reload publishes the credential's models in the global registry.
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 	for _, tt := range []struct {
 		cfg   *config.Config
 		sends int
