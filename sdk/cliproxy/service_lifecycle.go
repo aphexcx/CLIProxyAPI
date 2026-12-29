@@ -242,7 +242,10 @@ func (s *Service) Run(ctx context.Context) error {
 		s.configRuntimeMu.Unlock()
 	}
 
-	s.registerModelRefreshCallback()
+	// The callback is process-wide: left in place, it would put this service's
+	// models back into the registry at the first catalog change after the stop.
+	releaseModelRefresh := s.registerModelRefreshCallback()
+	defer releaseModelRefresh()
 	if !homeEnabled {
 		go s.runAntigravityModelRefresh(ctx)
 	}

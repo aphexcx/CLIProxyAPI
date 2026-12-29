@@ -43,15 +43,19 @@ type ModelRefreshCallback func(changedProviders []string)
 var (
 	refreshCallbackMu     sync.Mutex
 	refreshCallback       ModelRefreshCallback
+	refreshCallbackSeq    uint64
 	pendingRefreshChanges []string
 )
 
 // SetModelRefreshCallback registers a callback that is invoked when startup or
 // periodic model refresh detects changes. Only one callback is supported;
-// subsequent calls replace the previous callback.
-func SetModelRefreshCallback(cb ModelRefreshCallback) {
+// subsequent calls replace the previous callback. The returned release removes
+// cb, and does nothing once a later call has replaced it.
+func SetModelRefreshCallback(cb ModelRefreshCallback) (release func()) {
 	refreshCallbackMu.Lock()
 	refreshCallback = cb
+	refreshCallbackSeq++
+	seq := refreshCallbackSeq
 	var pending []string
 	if cb != nil && len(pendingRefreshChanges) > 0 {
 		pending = append([]string(nil), pendingRefreshChanges...)
@@ -61,6 +65,13 @@ func SetModelRefreshCallback(cb ModelRefreshCallback) {
 
 	if cb != nil && len(pending) > 0 {
 		cb(pending)
+	}
+	return func() {
+		refreshCallbackMu.Lock()
+		defer refreshCallbackMu.Unlock()
+		if refreshCallbackSeq == seq {
+			refreshCallback = nil
+		}
 	}
 }
 
