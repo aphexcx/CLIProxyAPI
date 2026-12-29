@@ -12,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestServiceShutdown_ViolentShutdownImmediatelyClosesServer(t *testing.T) {
@@ -156,5 +157,26 @@ func TestServiceRun_ShutdownContextFreshAtExit(t *testing.T) {
 	if errDialClosed == nil {
 		_ = connClosed.Close()
 		t.Fatal("expected server to be closed after Run exit, but dial succeeded")
+	}
+}
+
+// A hub that has stopped no longer answers model catalog changes. If it did,
+// the next change would put its seats back into the process-wide registry.
+func TestServiceRun_StoppedServiceIgnoresCatalogChanges(t *testing.T) {
+	publish := catalogTestPublisher(t, "claude")
+	service, stop := runSeatHoldService(t, filepath.Join(t.TempDir(), "config.yaml"))
+	seats := service.coreManager.List()
+	if len(seats) != 1 {
+		t.Fatalf("setup: %d seats, want 1", len(seats))
+	}
+	seat := seats[0].ID
+	models := registry.GetGlobalRegistry()
+	t.Cleanup(func() { models.UnregisterClient(seat) })
+	stop()
+	models.UnregisterClient(seat)
+
+	publish([]*registry.ModelInfo{{ID: "claude-stopped-service-catalog-change"}})
+	if got := models.GetModelsForClient(seat); len(got) != 0 {
+		t.Fatalf("a catalog change after the stop registered %d models of the stopped hub's seat", len(got))
 	}
 }

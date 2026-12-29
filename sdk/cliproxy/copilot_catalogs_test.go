@@ -35,6 +35,13 @@ func useCopilotTestModels(t *testing.T) {
 
 func copilotTestPublisher(t *testing.T) func([]*registry.ModelInfo) {
 	t.Helper()
+	return catalogTestPublisher(t, "copilot")
+}
+
+// catalogTestPublisher publishes the bundled model catalog with one section
+// replaced, and puts the bundled catalog back when the test ends.
+func catalogTestPublisher(t *testing.T, section string) func([]*registry.ModelInfo) {
+	t.Helper()
 	dir, err := filepath.Abs(filepath.Join("..", "..", "internal", "registry", "models"))
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +61,7 @@ func copilotTestPublisher(t *testing.T) func([]*registry.ModelInfo) {
 	return func(models []*registry.ModelInfo) {
 		t.Helper()
 		doc := ojson.NewDoc(raw)
-		if err := doc.Set("copilot", models); err != nil {
+		if err := doc.Set(section, models); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(sources.Catalog, doc.Bytes(), 0600); err != nil {
