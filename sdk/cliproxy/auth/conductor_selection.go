@@ -2138,6 +2138,10 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if err == nil {
 		return 0, false
 	}
+	if cliproxyexecutor.IsConnectRefusalSpent(err) || connectRefusalEndsWalk(ctx) {
+		// A refused connect was already asked again after its pauses.
+		return 0, false
+	}
 	var homeBusy *HomeConcurrencyBusyError
 	if errors.As(err, &homeBusy) && homeBusy != nil {
 		return 0, false

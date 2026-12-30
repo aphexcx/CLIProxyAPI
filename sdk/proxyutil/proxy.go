@@ -266,7 +266,9 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 	}
 	proxyConn, errDial := contextDialer.DialContext(ctx, network, proxyDialAddr(d.proxyURL))
 	if errDial != nil {
-		return nil, fmt.Errorf("dial HTTP proxy failed: %w", errDial)
+		// Named as net/http names it, so that a caller can tell a refusal by the
+		// proxy from one by the address behind it.
+		return nil, fmt.Errorf("dial HTTP proxy failed: %w", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errDial})
 	}
 
 	conn := proxyConn
