@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -231,5 +234,87 @@ func TestDoClaudeWithConnectRetryLeavesARefusingProxyAlone(t *testing.T) {
 		if !errors.Is(errDo, syscall.ECONNREFUSED) || cliproxyexecutor.IsConnectRefusalSpent(errDo) {
 			t.Fatalf("%s proxy: error = %v, want its refused connect as it came", scheme, errDo)
 		}
+	}
+}
+
+// refillingDoer runs refill in every pause: before each send but the first.
+type refillingDoer struct {
+	client *http.Client
+	refill func()
+	sends  int
+}
+
+func (d *refillingDoer) Do(req *http.Request) (*http.Response, error) {
+	if d.sends++; d.sends > 1 {
+		d.refill()
+	}
+	return d.client.Do(req)
+}
+
+// The worst the pause and the seat's kept connections can meet together: a kept
+// connection takes the call whole and hangs up with no byte of an answer, the next
+// connect is refused, and in the pause another call of the seat leaves a connection
+// in the pool again. One call goes out whole at most twice, however often that repeats.
+func TestDoClaudeWithConnectRetrySendsACallWholeAtMostTwice(t *testing.T) {
+	for name, call := range map[string]string{"small": "call", "large": strings.Repeat("large ", 4<<10)} {
+		t.Run(name, func(t *testing.T) {
+			var served sync.Map
+			u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+				if _, kept := served.LoadOrStore(r.RemoteAddr, true); kept {
+					hangUp(w)
+					return
+				}
+				_, _ = io.WriteString(w, "answered")
+			})
+			var toRefuse, refused atomic.Int32
+			dial := u.rt.pool.DialTLSContext
+			u.rt.pool.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if toRefuse.Add(-1) >= 0 {
+					refused.Add(1)
+					return nil, refusedDial()
+				}
+				return dial(ctx, network, addr)
+			}
+			leaveAConnection := func() {
+				left := toRefuse.Swap(0)
+				resp, errSend := u.send(t.Context(), "another call")
+				if errSend != nil {
+					t.Fatal(errSend)
+				}
+				if _, errRead := io.Copy(io.Discard, resp.Body); errRead != nil {
+					t.Fatal(errRead)
+				}
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Fatal(errClose)
+				}
+				for settled := ""; settled != "kept"; { // the connections that hung up are closed meanwhile
+					settled = <-u.settled
+				}
+				toRefuse.Store(left)
+			}
+			leaveAConnection()
+			tries, pauseMS := 3, 1
+			toRefuse.Store(int32(tries))
+			doer := &refillingDoer{client: &http.Client{Transport: u.rt}, refill: leaveAConnection}
+
+			resp, errDo := DoClaudeWithConnectRetry(doer, connectRetryRequest(t, t.Context(), connectRetryTestURL, []byte(call)), &config.Config{ConnectTries: &tries, ConnectPauseMS: &pauseMS})
+			if errDo == nil {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Fatal(errClose)
+				}
+			}
+			whole := 0
+			u.mu.Lock()
+			for _, body := range u.bodies {
+				if body == call {
+					whole++
+				}
+			}
+			u.mu.Unlock()
+			t.Logf("the call came in whole %d times, over %d sends and %d refused connects; error %v", whole, doer.sends, refused.Load(), errDo)
+			if whole < 1 || whole > 2 {
+				t.Fatalf("the call came in whole %d times, want once or twice", whole)
+			}
+		})
 	}
 }
