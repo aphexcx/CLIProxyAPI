@@ -113,6 +113,10 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.MaxRetryInterval != newCfg.MaxRetryInterval {
 		changes = append(changes, fmt.Sprintf("max-retry-interval: %d -> %d", oldCfg.MaxRetryInterval, newCfg.MaxRetryInterval))
 	}
+	if oldRetry, newRetry := oldCfg.EffectiveConnectRetry(), newCfg.EffectiveConnectRetry(); oldRetry != newRetry {
+		changes = append(changes, fmt.Sprintf("connect-retry: %d tries, %s pause, %s longest wait -> %d tries, %s pause, %s longest wait",
+			oldRetry.Tries, oldRetry.Pause, oldRetry.WaitMax, newRetry.Tries, newRetry.Pause, newRetry.WaitMax))
+	}
 	if oldCfg.ProxyURL != newCfg.ProxyURL {
 		changes = append(changes, fmt.Sprintf("proxy-url: %s -> %s", formatProxyURL(oldCfg.ProxyURL), formatProxyURL(newCfg.ProxyURL)))
 	}

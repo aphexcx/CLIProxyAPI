@@ -133,6 +133,20 @@ type Config struct {
 	// forbids positive cooldown waits; it does not disable same-round credential
 	// failover or immediate additional rounds allowed by RequestRetry.
 	MaxRetryInterval int `yaml:"max-retry-interval" json:"max-retry-interval"`
+	// ConnectTries is how many further times a refused connect to Anthropic's own
+	// address is asked again on the same credential, after a pause, before the
+	// request goes on to another credential. Nothing has been sent at that point.
+	// Unset means DefaultConnectTries. Zero or less in any one of the three
+	// connect settings switches the pause off, and with it the bound on how many
+	// further credentials such a request may try.
+	ConnectTries *int `yaml:"connect-tries,omitempty" json:"connect-tries,omitempty"`
+	// ConnectPauseMS is the first pause in milliseconds; each next one is twice as
+	// long, and each is drawn at random between half and one and a half of its
+	// length. Unset means DefaultConnectPauseMS.
+	ConnectPauseMS *int `yaml:"connect-pause-ms,omitempty" json:"connect-pause-ms,omitempty"`
+	// ConnectWaitMaxMS bounds all such pauses of one request together, over all its
+	// credentials, in milliseconds. Unset means DefaultConnectWaitMaxMS.
+	ConnectWaitMaxMS *int `yaml:"connect-wait-max-ms,omitempty" json:"connect-wait-max-ms,omitempty"`
 
 	// QuotaExceeded defines the behavior when a quota is exceeded.
 	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`

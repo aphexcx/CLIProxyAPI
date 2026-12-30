@@ -83,6 +83,10 @@ func normalizeAttemptError(auth *Auth, err error) error {
 		replaced.status = http.StatusNotFound
 		replaced.message = "model not supported by this upstream"
 	}
+	if cliproxyexecutor.IsConnectRefusalSpent(err) {
+		// The mark says only that the tries on this credential are spent.
+		return cliproxyexecutor.NewConnectRefusalSpentError(replaced)
+	}
 	return replaced
 }
 
