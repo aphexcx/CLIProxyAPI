@@ -673,3 +673,40 @@ func (c *leavingContext) Err() error {
 	}
 	return nil
 }
+
+// Where the seat's second send and the pause after a refused connect still meet: the
+// kept connection breaks with the call half out, the connect of the second send is
+// refused, and the pause asks again. The call then comes in whole, and once.
+func TestClaudeSeatCutOffCallGoesOutWholeOnceAfterARefusedConnect(t *testing.T) {
+	u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "answered") })
+	var refused atomic.Bool
+	dial := u.rt.pool.DialTLSContext
+	read := func(resp *http.Response, errSend error) {
+		t.Helper()
+		if errSend != nil {
+			t.Fatal(errSend)
+		}
+		if _, errRead := io.ReadAll(resp.Body); errRead != nil {
+			t.Fatal(errRead)
+		}
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Fatal(errClose)
+		}
+	}
+	read(u.send(t.Context(), "one"))
+	u.wantSettled("kept")
+
+	u.cutAfter(1, nil)
+	u.rt.pool.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !refused.Swap(true) {
+			return nil, refusedDial()
+		}
+		return dial(ctx, network, addr)
+	}
+	pauseMS := 1
+	read(DoClaudeWithConnectRetry(&http.Client{Transport: u.rt}, connectRetryRequest(t, t.Context(), connectRetryTestURL, []byte(largeSeatCall)), &config.Config{ConnectPauseMS: &pauseMS}))
+	if !refused.Load() {
+		t.Fatal("no connect was refused, the test needs one")
+	}
+	u.wantCounts(2, "one", largeSeatCall)
+}

@@ -298,7 +298,11 @@ func TestDoClaudeWithConnectRetrySendsACallWholeAtMostTwice(t *testing.T) {
 					t.Fatal(errClose)
 				}
 				for settled := ""; settled != "kept"; { // the connections that hung up are closed meanwhile
-					settled = <-u.settled
+					select {
+					case settled = <-u.settled:
+					case <-time.After(seatFailSafe):
+						t.Fatal("the other call's connection was not kept")
+					}
 				}
 				toRefuse.Store(left)
 			}
