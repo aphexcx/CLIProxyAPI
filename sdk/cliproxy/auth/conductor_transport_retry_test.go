@@ -42,6 +42,16 @@ func dialRefusedError() error {
 	}
 }
 
+// serverClosedIdleError is what net/http returns when the far side closed a kept
+// connection just as a call went out on it. Its type is unexported.
+func serverClosedIdleError() error {
+	return &url.Error{
+		Op:  "Post",
+		URL: "https://api.anthropic.com/v1/messages?beta=true",
+		Err: errors.New("http: server closed idle connection"),
+	}
+}
+
 func TestManager_ShouldRetryAfterError_RetriesPreHTTPTransportFailure(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	m.SetRetryConfig(1, 0, 0)
@@ -61,6 +71,7 @@ func TestManager_ShouldRetryAfterError_RetriesPreHTTPTransportFailure(t *testing
 		{name: "windows tls handshake", err: windowsCodexTLSHandshakeError(), want: true},
 		{name: "dial refused", err: dialRefusedError(), want: true},
 		{name: "unexpected eof", err: io.ErrUnexpectedEOF, want: true},
+		{name: "server closed idle connection", err: serverClosedIdleError(), want: true},
 		{name: "http2 force closed", err: errors.New("http2: client connection force closed via ClientConn.Close"), want: true},
 		{name: "http2 conn closed", err: &url.Error{Op: "Post", URL: "https://example.com", Err: errors.New("http2: client conn is closed")}, want: true},
 		{name: "unauthorized", err: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}, want: false},
@@ -218,6 +229,8 @@ func TestManager_MarkResult_PreHTTPTransportFailureDoesNotCooldown(t *testing.T)
 	}{
 		{name: "typed tls handshake", err: resultErrorFromError(windowsCodexTLSHandshakeError())},
 		{name: "connection reset message", err: &Error{Message: "connection reset"}},
+		{name: "server closed idle connection", err: resultErrorFromError(serverClosedIdleError())},
+		{name: "server closed idle connection message", err: &Error{Message: serverClosedIdleError().Error()}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

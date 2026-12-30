@@ -4832,6 +4832,7 @@ func isTransientTransportMessage(message string) bool {
 		strings.Contains(lower, "broken pipe"),
 		strings.Contains(lower, "connection aborted"),
 		strings.Contains(lower, "use of closed network connection"),
+		strings.Contains(lower, "server closed idle connection"),
 		strings.Contains(lower, "unexpected eof"),
 		isHTTP2ClosedConnectionMessage(lower):
 		return true

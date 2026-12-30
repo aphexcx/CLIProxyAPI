@@ -58,6 +58,30 @@ var v8SharedPaths = []configPath{
 
 var v8Aliases = append(append([]configPath(nil), v8ClientPaths...), v8SharedPaths...)
 
+// The pool block moves between the layouts as one, but each of its fields counts by
+// itself: a file may name some in one spelling and the rest in the other.
+var v8ClaudePoolPath = configPath{"claude.oauth-connection-pool", "oauth.providers.claude.oauth-connection-pool"}
+
+// carryLegacyPoolFields copies into the pool block's current spelling the fields that
+// only its old spelling names, so that the block can then move as one.
+func carryLegacyPoolFields(root *yaml.Node) {
+	old, current := yamlPath(root, v8ClaudePoolPath.old), yamlPath(root, v8ClaudePoolPath.current)
+	if old == nil || old.Kind != yaml.MappingNode || current == nil {
+		return
+	}
+	if current.Tag == "!!null" { // a block that names no field
+		current.Kind, current.Tag, current.Value = yaml.MappingNode, "!!map", ""
+	}
+	if current.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(old.Content); i += 2 {
+		if findMapKeyIndex(current, old.Content[i].Value) < 0 {
+			current.Content = append(current.Content, deepCopyNode(old.Content[i]), deepCopyNode(old.Content[i+1]))
+		}
+	}
+}
+
 var v8SharedStructPaths = []configPath{
 	{"oauth.providers.claude.header-defaults", "upstream.claude.header-defaults"},
 	{"oauth.providers.claude.claude-code", "upstream.claude"},
@@ -105,6 +129,7 @@ func CredentialConfigPaths() []CredentialConfigPath {
 		{"codex.websocket-compression", "upstream.codex.websocket-compression"},
 		{"codex", "oauth.providers.codex"}, {"codex-header-defaults", "oauth.providers.codex.header-defaults"},
 		{"claude.oauth-include-create-api-key", "oauth.providers.claude.oauth-include-create-api-key"},
+		{v8ClaudePoolPath.old, v8ClaudePoolPath.current},
 		{"claude", "upstream.claude"}, {"claude-code", "upstream.claude"},
 		{"disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"},
 		{"claude-header-defaults", "upstream.claude.header-defaults"},
@@ -400,6 +425,7 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 	if keys := yamlPath(root, "api-keys"); keys != nil && keys.Kind == yaml.MappingNode {
 		deleteYAMLPath(root, "api-keys")
 	}
+	carryLegacyPoolFields(root)
 	for _, path := range v8Paths {
 		if value := yamlPath(root, path.current); value != nil {
 			copy := copyYAMLPathValue(root, path.current)
@@ -653,6 +679,7 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 	if err != nil {
 		return nil, false, nil, err
 	}
+	carryLegacyPoolFields(root)
 	// Move leaf fields before checking empty containers so migrating a leaf into
 	// an existing empty container (e.g. claude.oauth-include-create-api-key into
 	// oauth.providers.claude: {}) populates it instead of moving it away.
@@ -740,9 +767,20 @@ func removeConflictingConfigPaths(root *yaml.Node) bool {
 		changed = removeConfigPath(root, oldPrivateIPs, false)
 	}
 	for _, path := range append(append([]configPath(nil), v8Aliases...), v8Paths...) {
-		if legacyPath(view, path.old) != nil && yamlPath(view, path.current) != nil {
-			changed = removeConfigPath(root, path.old, false) || changed
+		old, current := legacyPath(view, path.old), yamlPath(view, path.current)
+		if old == nil || current == nil {
+			continue
 		}
+		if path == v8ClaudePoolPath && old.Kind == yaml.MappingNode && len(old.Content) != 0 {
+			// Only the fields the new block names too; the others are said nowhere else.
+			for i := 0; i+1 < len(old.Content); i += 2 {
+				if field := old.Content[i].Value; findMapKeyIndex(current, field) >= 0 {
+					changed = removeConfigPath(root, path.old+"."+field, false) || changed
+				}
+			}
+			continue
+		}
+		changed = removeConfigPath(root, path.old, false) || changed
 	}
 	for _, path := range append(append([]configPath(nil), v8StructPaths...), v8SharedStructPaths...) {
 		if yamlPath(view, path.current) != nil {

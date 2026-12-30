@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -234,6 +235,114 @@ func TestParseConfigBytesClaudeUpstreamRequestCompression(t *testing.T) {
 			if got := cfg.ForAPIKey().Claude.UpstreamRequestCompression; got != tt.want {
 				t.Fatalf("cfg.ForAPIKey().Claude.UpstreamRequestCompression = %t, want %t", got, tt.want)
 			}
+		})
+	}
+}
+
+func TestParseConfigBytesClaudeOAuthConnectionPool(t *testing.T) {
+	for name, raw := range map[string]string{
+		"legacy layout": "claude:\n  oauth-connection-pool:\n    idle-conn-timeout: 45s\n    max-idle-conns-per-host: 0\n",
+		"v8 layout":     "config-version: 8\noauth:\n  providers:\n    claude:\n      oauth-connection-pool:\n        idle-conn-timeout: 45s\n        max-idle-conns-per-host: 0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(raw))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			pool := cfg.Claude.OAuthConnectionPool
+			if pool == nil || pool.IdleConnTimeout != "45s" || pool.MaxIdleConnsPerHost == nil || *pool.MaxIdleConnsPerHost != 0 {
+				t.Fatalf("Claude.OAuthConnectionPool = %+v, want 45s and an explicit 0", pool)
+			}
+			migrated, _, errMigrate := NormalizeConfigLayout([]byte(raw), true)
+			if errMigrate != nil {
+				t.Fatalf("NormalizeConfigLayout() error = %v", errMigrate)
+			}
+			if errValidate := ValidateV8Config(migrated); errValidate != nil {
+				t.Fatalf("ValidateV8Config() error = %v", errValidate)
+			}
+			again, errAgain := ParseConfigBytes(migrated)
+			if errAgain != nil {
+				t.Fatalf("ParseConfigBytes(migrated) error = %v", errAgain)
+			}
+			if !reflect.DeepEqual(again.Claude.OAuthConnectionPool, pool) {
+				t.Fatalf("migration changed the pool to %+v:\n%s", again.Claude.OAuthConnectionPool, migrated)
+			}
+		})
+	}
+	// A bare number, as in idle-conn-timeout: 0, is the switch-off and must parse.
+	cfg, errParse := ParseConfigBytes([]byte("claude:\n  oauth-connection-pool:\n    idle-conn-timeout: 0\n"))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if pool := cfg.Claude.OAuthConnectionPool; pool == nil || pool.IdleConnTimeout != "0" {
+		t.Fatalf("Claude.OAuthConnectionPool = %+v, want idle-conn-timeout 0", pool)
+	}
+	cfg, errParse = ParseConfigBytes([]byte("port: 8317\n"))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if cfg.Claude.OAuthConnectionPool != nil {
+		t.Fatalf("Claude.OAuthConnectionPool = %+v, want nil when the config names none", cfg.Claude.OAuthConnectionPool)
+	}
+}
+
+// A file may hold the pool block in both spellings, each with other fields. Every
+// field counts by itself: the new spelling wins where both name it, and no value is
+// lost when it is read, when startup cleans the file, or when a write migrates it.
+func TestClaudeOAuthConnectionPoolInBothSpellings(t *testing.T) {
+	const newBlock = "oauth:\n  providers:\n    claude:\n      oauth-connection-pool:"
+	for name, raw := range map[string]string{
+		"old off and 17s, new 4":      "claude:\n  oauth-connection-pool:\n    enabled: false\n    idle-conn-timeout: 17s\n" + newBlock + "\n        max-idle-conns-per-host: 4\n",
+		"old 4, new off and 17s":      "claude:\n  oauth-connection-pool:\n    max-idle-conns-per-host: 4\n" + newBlock + "\n        enabled: false\n        idle-conn-timeout: 17s\n",
+		"both name one field":         "claude:\n  oauth-connection-pool:\n    enabled: false\n    idle-conn-timeout: 17s\n    max-idle-conns-per-host: 9\n" + newBlock + "\n        max-idle-conns-per-host: 4\n",
+		"new block without a field":   "claude:\n  oauth-connection-pool:\n    enabled: false\n    idle-conn-timeout: 17s\n    max-idle-conns-per-host: 4\n" + newBlock + "\n",
+		"old block without a field":   "claude:\n  oauth-connection-pool:\n" + newBlock + "\n        enabled: false\n        idle-conn-timeout: 17s\n        max-idle-conns-per-host: 4\n",
+		"new block merges the old in": "claude:\n  oauth-connection-pool: &pool\n    enabled: false\n    idle-conn-timeout: 17s\n" + newBlock + "\n        <<: *pool\n        max-idle-conns-per-host: 4\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if errWrite := os.WriteFile(path, []byte(raw), 0o600); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			check := func(when string, cfg *Config, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("%s: %v", when, err)
+				}
+				pool := cfg.Claude.OAuthConnectionPool
+				if pool == nil || pool.Enabled == nil || *pool.Enabled || pool.IdleConnTimeout != "17s" || pool.MaxIdleConnsPerHost == nil || *pool.MaxIdleConnsPerHost != 4 {
+					saved, _ := os.ReadFile(path)
+					t.Fatalf("%s: the pool is not off with 17s and 4: %+v\n%s", when, pool, saved)
+				}
+			}
+			cfg, errLoad := LoadConfig(path)
+			check("first load", cfg, errLoad)
+			cleaned, errRead := os.ReadFile(path)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			if strings.Contains(string(cleaned), "max-idle-conns-per-host: 9") {
+				t.Fatalf("the cleanup left an old field that the new spelling overrides:\n%s", cleaned)
+			}
+			cfg, errLoad = LoadConfig(path)
+			check("load after the startup cleanup", cfg, errLoad)
+
+			for when, source := range map[string][]byte{"migration of the file as it was": []byte(raw), "migration of the cleaned file": cleaned} {
+				migrated, _, errMigrate := NormalizeConfigLayout(source, true)
+				if errMigrate == nil {
+					errMigrate = ValidateV8Config(migrated)
+				}
+				if errMigrate != nil {
+					t.Fatalf("%s: %v", when, errMigrate)
+				}
+				parsed, errParse := ParseConfigBytes(migrated)
+				check(when, parsed, errParse)
+			}
+			if errSave := SaveConfigPreserveComments(path, cfg); errSave != nil {
+				t.Fatal(errSave)
+			}
+			cfg, errLoad = LoadConfig(path)
+			check("load after a save", cfg, errLoad)
 		})
 	}
 }

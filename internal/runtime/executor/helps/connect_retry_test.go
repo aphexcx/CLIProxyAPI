@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -92,10 +95,10 @@ func TestDoClaudeWithConnectRetryAnswersAfterRefusedDials(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
 		}}
 		client := &http.Client{Transport: newClaudeCodeRoundTripperForDialerAndRoots(dialer, roots)}
-		one := 1
+		tries, pauseMS := 3, 1
 		body := []byte(`{"model":"claude-opus-5-6"}`)
 
-		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, body), &config.Config{ConnectPauseMS: &one})
+		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, body), &config.Config{ConnectTries: &tries, ConnectPauseMS: &pauseMS})
 		if errDo != nil {
 			t.Fatalf("%d refused dials: %v", refusals, errDo)
 		}
@@ -111,21 +114,30 @@ func TestDoClaudeWithConnectRetryAnswersAfterRefusedDials(t *testing.T) {
 }
 
 func TestDoClaudeWithConnectRetryPausesThenGivesUp(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dialer := &refusingDialer{}
-		client := &http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}
-		_, errPlain := client.Do(connectRetryRequest(t, t.Context(), connectRetryTestURL, nil))
-		dialer.at = nil
+	three := 3
+	for _, tt := range []struct {
+		cfg   *config.Config
+		waits []time.Duration
+	}{
+		{cfg: &config.Config{}, waits: []time.Duration{500 * time.Millisecond}}, // by default one further try
+		{cfg: &config.Config{ConnectTries: &three}, waits: []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			dialer := &refusingDialer{}
+			client := &http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}
+			_, errPlain := client.Do(connectRetryRequest(t, t.Context(), connectRetryTestURL, nil))
+			dialer.at = nil
 
-		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{})
-		if resp != nil || !errors.Is(errDo, syscall.ECONNREFUSED) || !cliproxyexecutor.IsConnectRefusalSpent(errDo) {
-			t.Fatalf("result = %v, %v, want the refused connect marked as spent", resp, errDo)
-		}
-		if errDo.Error() != errPlain.Error() {
-			t.Fatalf("error text = %q, want the refused connect's own %q", errDo, errPlain)
-		}
-		assertConnectWaits(t, dialer.waits(), 500*time.Millisecond, time.Second, 2*time.Second)
-	})
+			resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), tt.cfg)
+			if resp != nil || !errors.Is(errDo, syscall.ECONNREFUSED) || !cliproxyexecutor.IsConnectRefusalSpent(errDo) {
+				t.Fatalf("result = %v, %v, want the refused connect marked as spent", resp, errDo)
+			}
+			if errDo.Error() != errPlain.Error() {
+				t.Fatalf("error text = %q, want the refused connect's own %q", errDo, errPlain)
+			}
+			assertConnectWaits(t, dialer.waits(), tt.waits...)
+		})
+	}
 }
 
 // One call waits at most the configured time over all its credentials, and a
@@ -202,8 +214,9 @@ func TestDoClaudeWithConnectRetryKeepsPausesOutOfTheFirstByteTimeout(t *testing.
 	synctest.Test(t, func(t *testing.T) {
 		dialer := &refusingDialer{}
 		client := withCredentialTimeouts(&http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}, timedCredential("1", ""))
+		tries := 3
 		started := time.Now()
-		_, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{})
+		_, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{ConnectTries: &tries})
 		if !cliproxyexecutor.IsConnectRefusalSpent(errDo) || len(dialer.at) != 4 {
 			t.Fatalf("%d dials, error %v, want 4 and the refused connect", len(dialer.at), errDo)
 		}
@@ -231,5 +244,91 @@ func TestDoClaudeWithConnectRetryLeavesARefusingProxyAlone(t *testing.T) {
 		if !errors.Is(errDo, syscall.ECONNREFUSED) || cliproxyexecutor.IsConnectRefusalSpent(errDo) {
 			t.Fatalf("%s proxy: error = %v, want its refused connect as it came", scheme, errDo)
 		}
+	}
+}
+
+// refillingDoer runs refill in every pause: before each send but the first.
+type refillingDoer struct {
+	client *http.Client
+	refill func()
+	sends  int
+}
+
+func (d *refillingDoer) Do(req *http.Request) (*http.Response, error) {
+	if d.sends++; d.sends > 1 {
+		d.refill()
+	}
+	return d.client.Do(req)
+}
+
+// The worst the pause and the seat's kept connections can meet together: a kept
+// connection takes the call whole and hangs up with no byte of an answer, the next
+// connect is refused, and in the pause another call of the seat leaves a connection
+// in the pool again. One call goes out whole at most twice, however often that repeats.
+func TestDoClaudeWithConnectRetrySendsACallWholeAtMostTwice(t *testing.T) {
+	for name, call := range map[string]string{"small": "call", "large": strings.Repeat("large ", 4<<10)} {
+		t.Run(name, func(t *testing.T) {
+			var served sync.Map
+			u := newSeatUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+				if _, kept := served.LoadOrStore(r.RemoteAddr, true); kept {
+					hangUp(w)
+					return
+				}
+				_, _ = io.WriteString(w, "answered")
+			})
+			var toRefuse, refused atomic.Int32
+			dial := u.rt.pool.DialTLSContext
+			u.rt.pool.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if toRefuse.Add(-1) >= 0 {
+					refused.Add(1)
+					return nil, refusedDial()
+				}
+				return dial(ctx, network, addr)
+			}
+			leaveAConnection := func() {
+				left := toRefuse.Swap(0)
+				resp, errSend := u.send(t.Context(), "another call")
+				if errSend != nil {
+					t.Fatal(errSend)
+				}
+				if _, errRead := io.Copy(io.Discard, resp.Body); errRead != nil {
+					t.Fatal(errRead)
+				}
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Fatal(errClose)
+				}
+				for settled := ""; settled != "kept"; { // the connections that hung up are closed meanwhile
+					select {
+					case settled = <-u.settled:
+					case <-time.After(seatFailSafe):
+						t.Fatal("the other call's connection was not kept")
+					}
+				}
+				toRefuse.Store(left)
+			}
+			leaveAConnection()
+			tries, pauseMS := 3, 1
+			toRefuse.Store(int32(tries))
+			doer := &refillingDoer{client: &http.Client{Transport: u.rt}, refill: leaveAConnection}
+
+			resp, errDo := DoClaudeWithConnectRetry(doer, connectRetryRequest(t, t.Context(), connectRetryTestURL, []byte(call)), &config.Config{ConnectTries: &tries, ConnectPauseMS: &pauseMS})
+			if errDo == nil {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Fatal(errClose)
+				}
+			}
+			whole := 0
+			u.mu.Lock()
+			for _, body := range u.bodies {
+				if body == call {
+					whole++
+				}
+			}
+			u.mu.Unlock()
+			t.Logf("the call came in whole %d times, over %d sends and %d refused connects; error %v", whole, doer.sends, refused.Load(), errDo)
+			if whole < 1 || whole > 2 {
+				t.Fatalf("the call came in whole %d times, want once or twice", whole)
+			}
+		})
 	}
 }

@@ -168,6 +168,28 @@ func TestOrderedRequestConnReportsPartialBodyWrite(t *testing.T) {
 	}
 }
 
+func TestWriteFailedTellsABrokenRequest(t *testing.T) {
+	const request = "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi"
+	underlying := &partialErrorConn{}
+	conn := NewOrderedRequestConn(underlying, func(_, _ string) []string { return []string{"Content-Length"} })
+	if _, errWrite := io.WriteString(conn, request); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if WriteFailed(conn) {
+		t.Fatal("WriteFailed = true after a request that went out whole")
+	}
+	underlying.failErr = errors.New("injected write error")
+	if _, errWrite := io.WriteString(conn, request); errWrite == nil {
+		t.Fatal("want the injected error")
+	}
+	if !WriteFailed(conn) {
+		t.Fatal("WriteFailed = false after a failed write")
+	}
+	if WriteFailed(underlying) {
+		t.Fatal("WriteFailed = true for a connection of another kind")
+	}
+}
+
 func TestOrderedRequestConnTracksOnlyWrittenChunkBytesAfterPartialError(t *testing.T) {
 	underlying := &partialErrorConn{}
 	conn := NewOrderedRequestConn(underlying, func(_, _ string) []string { return []string{"Host", "Transfer-Encoding"} })

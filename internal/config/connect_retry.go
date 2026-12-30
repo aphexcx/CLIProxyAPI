@@ -5,7 +5,7 @@ import "time"
 // Defaults of the pause after a refused connect. They hold for a config that
 // names none of the three settings.
 const (
-	DefaultConnectTries     = 3
+	DefaultConnectTries     = 1
 	DefaultConnectPauseMS   = 500
 	DefaultConnectWaitMaxMS = 8000
 )
