@@ -95,10 +95,10 @@ func TestDoClaudeWithConnectRetryAnswersAfterRefusedDials(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
 		}}
 		client := &http.Client{Transport: newClaudeCodeRoundTripperForDialerAndRoots(dialer, roots)}
-		one := 1
+		tries, pauseMS := 3, 1
 		body := []byte(`{"model":"claude-opus-5-6"}`)
 
-		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, body), &config.Config{ConnectPauseMS: &one})
+		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, body), &config.Config{ConnectTries: &tries, ConnectPauseMS: &pauseMS})
 		if errDo != nil {
 			t.Fatalf("%d refused dials: %v", refusals, errDo)
 		}
@@ -114,21 +114,30 @@ func TestDoClaudeWithConnectRetryAnswersAfterRefusedDials(t *testing.T) {
 }
 
 func TestDoClaudeWithConnectRetryPausesThenGivesUp(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dialer := &refusingDialer{}
-		client := &http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}
-		_, errPlain := client.Do(connectRetryRequest(t, t.Context(), connectRetryTestURL, nil))
-		dialer.at = nil
+	three := 3
+	for _, tt := range []struct {
+		cfg   *config.Config
+		waits []time.Duration
+	}{
+		{cfg: &config.Config{}, waits: []time.Duration{500 * time.Millisecond}}, // by default one further try
+		{cfg: &config.Config{ConnectTries: &three}, waits: []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			dialer := &refusingDialer{}
+			client := &http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}
+			_, errPlain := client.Do(connectRetryRequest(t, t.Context(), connectRetryTestURL, nil))
+			dialer.at = nil
 
-		resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{})
-		if resp != nil || !errors.Is(errDo, syscall.ECONNREFUSED) || !cliproxyexecutor.IsConnectRefusalSpent(errDo) {
-			t.Fatalf("result = %v, %v, want the refused connect marked as spent", resp, errDo)
-		}
-		if errDo.Error() != errPlain.Error() {
-			t.Fatalf("error text = %q, want the refused connect's own %q", errDo, errPlain)
-		}
-		assertConnectWaits(t, dialer.waits(), 500*time.Millisecond, time.Second, 2*time.Second)
-	})
+			resp, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), tt.cfg)
+			if resp != nil || !errors.Is(errDo, syscall.ECONNREFUSED) || !cliproxyexecutor.IsConnectRefusalSpent(errDo) {
+				t.Fatalf("result = %v, %v, want the refused connect marked as spent", resp, errDo)
+			}
+			if errDo.Error() != errPlain.Error() {
+				t.Fatalf("error text = %q, want the refused connect's own %q", errDo, errPlain)
+			}
+			assertConnectWaits(t, dialer.waits(), tt.waits...)
+		})
+	}
 }
 
 // One call waits at most the configured time over all its credentials, and a
@@ -205,8 +214,9 @@ func TestDoClaudeWithConnectRetryKeepsPausesOutOfTheFirstByteTimeout(t *testing.
 	synctest.Test(t, func(t *testing.T) {
 		dialer := &refusingDialer{}
 		client := withCredentialTimeouts(&http.Client{Transport: newClaudeCodeRoundTripperForDialer(dialer)}, timedCredential("1", ""))
+		tries := 3
 		started := time.Now()
-		_, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{})
+		_, errDo := DoClaudeWithConnectRetry(client, connectRetryRequest(t, t.Context(), connectRetryTestURL, nil), &config.Config{ConnectTries: &tries})
 		if !cliproxyexecutor.IsConnectRefusalSpent(errDo) || len(dialer.at) != 4 {
 			t.Fatalf("%d dials, error %v, want 4 and the refused connect", len(dialer.at), errDo)
 		}

@@ -314,7 +314,7 @@ routing:
     # and starts no further retry round for this error. Every other error is untouched.
     # The values shown are the defaults. Zero in any one of the three switches all of
     # this off, the bound on further credentials included.
-    connect-tries: 3
+    connect-tries: 1
     connect-pause-ms: 500
     connect-wait-max-ms: 8000
 

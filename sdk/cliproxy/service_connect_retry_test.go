@@ -37,9 +37,9 @@ func TestConnectRetrySettingsFollowAConfigReload(t *testing.T) {
 		cfg   *config.Config
 		sends int
 	}{
-		{cfg: &config.Config{ConnectPauseMS: number(1)}, sends: 4},
+		{cfg: &config.Config{ConnectPauseMS: number(1)}, sends: 2},
 		{cfg: &config.Config{ConnectTries: number(0)}, sends: 1},
-		{cfg: &config.Config{ConnectTries: number(1), ConnectPauseMS: number(1)}, sends: 2},
+		{cfg: &config.Config{ConnectTries: number(3), ConnectPauseMS: number(1)}, sends: 4},
 	} {
 		if !service.applyConfigUpdateWithAuthSynthesis(t.Context(), tt.cfg, false) {
 			t.Fatal("config was not applied")

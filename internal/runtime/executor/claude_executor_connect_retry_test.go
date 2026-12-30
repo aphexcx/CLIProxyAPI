@@ -30,7 +30,7 @@ func TestClaudeExecutorAsksARefusedConnectAgainOnAllPaths(t *testing.T) {
 						t.Fatal(errRead)
 					}
 					bodies, headers = append(bodies, wire), append(headers, req.Header.Clone())
-					if len(bodies) <= 2 {
+					if len(bodies) == 1 {
 						return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 					}
 					return &http.Response{
@@ -61,8 +61,8 @@ func TestClaudeExecutorAsksARefusedConnectAgainOnAllPaths(t *testing.T) {
 				case "count_tokens":
 					_, errSend = executor.CountTokens(ctx, auth, request, options)
 				}
-				if errSend == nil || len(bodies) != 3 {
-					t.Fatalf("%d sends, error %v, want two refused connects and then the upstream's answer", len(bodies), errSend)
+				if errSend == nil || len(bodies) != 2 {
+					t.Fatalf("%d sends, error %v, want one refused connect and then the upstream's answer", len(bodies), errSend)
 				}
 				if got := headers[0].Get("Content-Encoding"); got != encoding || len(bodies[0]) == 0 {
 					t.Fatalf("first send: encoding %q with %d bytes, want %q", got, len(bodies[0]), encoding)
