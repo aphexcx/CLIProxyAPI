@@ -120,6 +120,11 @@ func TestSwitchOnByAFileWriteNamesNoCall(t *testing.T) {
 	h.writeFile(true, strings.TrimSuffix(seatJSON("token-1"), "}")+`,"disabled":false}`)
 	h.awaitToken("token-1")
 	h.requireSwitchedOnBy("", before)
+
+	// A call that comes later did not switch it on.
+	h.settle()
+	h.must(h.patch("/v8/management/credentials/fields", fmt.Sprintf(`{"name":%q,"note":"a word"}`, h.seat)))
+	h.requireSwitchedOnBy("", before)
 }
 
 // Only a change from off to on counts, and what follows it does not blur it.
