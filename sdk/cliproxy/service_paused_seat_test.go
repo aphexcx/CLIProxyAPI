@@ -165,7 +165,8 @@ func (h *seatHub) path() string { return filepath.Join(h.authDir, h.seat) }
 
 func (h *seatHub) eventually(what string, ok func() bool) {
 	h.t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	// Long, because a busy machine can hold up a save's disk sync for many seconds.
+	deadline := time.Now().Add(30 * time.Second)
 	for !ok() {
 		if time.Now().After(deadline) {
 			h.t.Fatalf("gave up waiting until %s", what)

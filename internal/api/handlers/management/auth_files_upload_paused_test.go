@@ -8,12 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // The older upload road builds a record itself for a file type that only a plugin can
@@ -97,5 +101,62 @@ func TestKeepPauseOfAFileWithSeveralSeats(t *testing.T) {
 				t.Fatalf("uploaded JSON = %s, want disabled = %t", kept, tc.wantDisabled)
 			}
 		})
+	}
+}
+
+// The whole v8 road, with a relative auth directory: the upload names the file by its
+// absolute path, the loader by the relative one, and both mean the same file.
+func TestUploadV8OfAFileWithOneSeatOffLeavesTheOtherOn(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	const authDir, name, content = "auths", "accounts.json", `{"type":"vendor"}`
+	path := filepath.Join(authDir, name)
+	if errMkdir := os.Mkdir(authDir, 0o700); errMkdir != nil {
+		t.Fatal(errMkdir)
+	}
+	if errWrite := os.WriteFile(path, []byte(content), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	host := pluginhost.New()
+	host.RegisterPluginForTest("vendor-plugin", pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+		AuthProvider: &v8UploadTestAuthProvider{
+			testAuthProvider: testAuthProvider{identifier: "vendor", identifiers: []string{"vendor"}},
+			parseFn: func(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+				return pluginapi.AuthParseResponse{Handled: true, Auths: []pluginapi.AuthData{
+					{Provider: "vendor", ID: "seat-a", StorageJSON: req.RawJSON, Disabled: true, Metadata: map[string]any{"disabled": true}},
+					{Provider: "vendor", ID: "seat-b", StorageJSON: req.RawJSON},
+				}}, nil
+			},
+		},
+	}})
+	manager := coreauth.NewManager(nil, nil, nil)
+	cfg := &config.Config{AuthDir: authDir}
+	loaded, errLoad := synthesizer.NewFileSynthesizer().Synthesize(&synthesizer.SynthesisContext{
+		Config: cfg, AuthDir: authDir, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(), PluginAuthParser: host,
+	})
+	if errLoad != nil || len(loaded) != 2 {
+		t.Fatalf("loaded %d seats: %v", len(loaded), errLoad)
+	}
+	for _, seat := range loaded {
+		if _, errRegister := manager.Register(context.Background(), seat); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	h := NewHandlerWithoutConfigFilePath(cfg, manager)
+	h.tokenStore = &memoryAuthStore{}
+	h.SetPluginHost(host)
+	rec := performUploadRequest(t, newV8AndV0AuthRouter(h), "/v8/management/credentials", false, map[string]string{name: content}, []string{name})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	data, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	if string(data) != content {
+		t.Fatalf("file = %s, want it as uploaded", data)
+	}
+	if other, ok := manager.GetByID("seat-b"); !ok || other.Disabled {
+		t.Fatal("the other seat of the file went off")
 	}
 }

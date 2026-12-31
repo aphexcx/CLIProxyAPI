@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -59,10 +61,13 @@ func (m *Manager) carryPauseLocked(existing, snapshot *Auth) bool {
 	var seats []*Auth
 	if existing != nil {
 		seats = append(seats, existing)
+		if !FilePaused(seats) {
+			return false
+		}
 	}
-	if path := snapshot.Attributes[AttributePath]; path != "" {
+	if path := credentialFileKey(snapshot); path != "" {
 		for id, auth := range m.auths {
-			if id != snapshot.ID && auth != nil && auth.Attributes[AttributePath] == path {
+			if id != snapshot.ID && credentialFileKey(auth) == path {
 				seats = append(seats, auth)
 			}
 		}
@@ -72,9 +77,6 @@ func (m *Manager) carryPauseLocked(existing, snapshot *Auth) bool {
 	}
 	snapshot.Disabled = true
 	snapshot.Status = StatusDisabled
-	if snapshot.StatusMessage == "" {
-		snapshot.StatusMessage = seats[0].StatusMessage
-	}
 	if snapshot.Metadata == nil {
 		snapshot.Metadata = make(map[string]any)
 	}
@@ -82,9 +84,25 @@ func (m *Manager) carryPauseLocked(existing, snapshot *Auth) bool {
 	return true
 }
 
+// credentialFileKey names the file of a seat in one form. An upload records the absolute
+// path and the loader the path as configured, which may be relative.
+func credentialFileKey(auth *Auth) string {
+	if auth == nil || auth.Attributes[AttributePath] == "" {
+		return ""
+	}
+	path := auth.Attributes[AttributePath]
+	if abs, errAbs := filepath.Abs(path); errAbs == nil {
+		path = abs
+	}
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	return path
+}
+
 // saveCarriedPause adds the flag to the file of a seat that carryPauseLocked kept paused,
 // so that the pause also outlives the next start. The caller holds the seat's mutation
-// gate, so no resume can come in between.
+// gate, so no resume of this seat can come in between.
 func saveCarriedPause(path string, auth *Auth) {
 	if errWrite := writeCarriedPause(path, IsCodexAuthRecord(auth)); errWrite != nil {
 		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Errorf("credential stays paused in memory only, its file does not carry the flag: %v", errWrite)

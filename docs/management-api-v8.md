@@ -268,7 +268,9 @@ something says otherwise. The pause is the `disabled` key of the credential file
 - A delete ends the pause with the credential. So does a file without the key that is
   put in place while the hub is stopped.
 
-This holds for every credential that is off, also one that the hub switched off itself.
+This holds for every file whose credential is off, also when the hub switched it off
+itself. A file that a plugin expands into several credentials counts as paused only when
+all of them are off.
 
 When the change cannot be saved, the call answers 500 and the credential stays as it
 was. A Git, Postgres or object store writes its local copy first; when only the remote

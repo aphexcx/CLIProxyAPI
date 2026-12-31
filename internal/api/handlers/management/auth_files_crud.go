@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -403,9 +404,13 @@ func (h *Handler) authFilePaused(path string) bool {
 	if h.authManager == nil {
 		return false
 	}
+	auths := h.authManager.List()
+	if !slices.ContainsFunc(auths, func(auth *coreauth.Auth) bool { return coreauth.FilePaused([]*coreauth.Auth{auth}) }) {
+		return false
+	}
 	resolved := canonicalV8AuthFilePath(path)
 	var seats []*coreauth.Auth
-	for _, auth := range h.authManager.List() {
+	for _, auth := range auths {
 		if h.authMatchesV8SourcePath(auth, path, resolved) {
 			seats = append(seats, auth)
 		}
