@@ -43,6 +43,16 @@ describe('auth file card presentation contract', () => {
     expect(styles).not.toMatch(/\.cardDisabled\s*\{[^}]*opacity:/);
   });
 
+  test('shows the whole note of a switched-off credential, in the compact view too', () => {
+    // The note says why a credential is off and on whose word. A cut line loses the second half.
+    expect(source).toContain('{noteValue && (!compact || file.disabled === true) && (');
+    expect(source).toContain('className={file.disabled === true ? styles.noteOff : styles.note}');
+    const noteOff = styles.match(/\.noteOff\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(noteOff).toContain('overflow-wrap: anywhere');
+    expect(noteOff).not.toContain('text-ellipsis');
+    expect(styles.match(/\.note\s*\{([^}]*)\}/)?.[1]).toContain('text-ellipsis');
+  });
+
   test('uses a plain-text weight tooltip while preserving the details link', () => {
     expect(source).toContain("title={t('auth_files.weight_tooltip')}");
     expect(source).not.toContain("title={t('auth_files.weight_hint')}");

@@ -256,6 +256,48 @@ and a later usage poll may restore a hold if the window remains full.
 `routing.cooldown.save-cooldown-status: true` persists holds across restarts;
 usage observations and ranks are never written to auth files.
 
+### Paused credentials
+
+`PATCH /credentials/status` with `"disabled": true` pauses a credential until it is
+switched on again. The pause is the `disabled` key of the credential file.
+
+An upload under the same name, or another program's write of the file, ends the pause when
+its JSON has no `disabled` key, as it does with `"disabled": false`.
+
+When the pause or its end cannot be saved, the status PATCH answers 500 and the credential
+stays as it was. A Git, Postgres or object store writes its local copy first; when only the
+remote save failed, the hub can still take the change in from that copy.
+
+The credential's `note` can tell people why it is off and on whose word. Set it with
+`PATCH /credentials/fields`, also while the credential is paused:
+
+```json
+{"name": "claude-seat.json", "note": "Off: another assistant runs on it. On the owner's word."}
+```
+
+The note is stored in the credential file, so it survives a restart. When it cannot be
+saved, this call still answers 200 and the note lasts until the restart. A credential that
+a plugin expanded from its file takes no note; the call answers 409. The panel shows the
+whole note on the card of a credential that is off, in the compact view too.
+
+Nothing clears the note when the credential is switched on, the panel's switch included.
+That is left to whoever wrote it. An upload replaces the note with the rest of the file.
+
+Every entry of `GET /v8/management/credentials` has a `switched_on` field. It is `null`,
+or it states when the credential was last switched from off to on, and by which call:
+
+```json
+{"at": "2026-12-31T09:00:00Z", "call": "PATCH /v8/management/credentials/status"}
+```
+
+`call` is the method and path of the management call, without its query. The panel uses
+the v8 path. `call` is empty when no management call did it, for example when another
+program wrote the file. It can also be empty for a moment while an upload is still
+running; the path then follows under the same `at`. The field is kept in memory, so it is
+`null` after a restart, and for a credential that was deleted and added again. A pause, or
+a later change of a credential that is on already, leaves it as it is. The v0 list does
+not have it.
+
 ### Refused credentials
 
 Every entry of `GET /v8/management/credentials` has a `refusal` field. It is

@@ -126,7 +126,8 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		return
 	}
 
-	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	// A pause or a resume that was not saved ends at the next start, so it is an error.
+	updatedAuth, committed, errModify := h.authManager.Modify(coreauth.WithRequiredPersist(ctx), targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
 		applyAuthDisabledState(current, *req.Disabled)
 		return nil
 	})

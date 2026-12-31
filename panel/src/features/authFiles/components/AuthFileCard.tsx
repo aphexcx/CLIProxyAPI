@@ -176,8 +176,8 @@ export function AuthFileCard(props: AuthFileCardProps) {
         </p>
       )}
 
-      {!compact && noteValue && (
-        <p className={styles.note} title={noteValue}>
+      {noteValue && (!compact || file.disabled === true) && (
+        <p className={file.disabled === true ? styles.noteOff : styles.note} title={noteValue}>
           {noteValue}
         </p>
       )}

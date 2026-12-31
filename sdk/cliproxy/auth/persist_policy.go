@@ -3,6 +3,7 @@ package auth
 import "context"
 
 type skipPersistContextKey struct{}
+type requiredPersistContextKey struct{}
 type deferAPIKeyModelAliasRebuildContextKey struct{}
 type authCreationIntentContextKey struct{}
 
@@ -56,6 +57,24 @@ func shouldSkipPersist(ctx context.Context) bool {
 	v := ctx.Value(skipPersistContextKey{})
 	enabled, ok := v.(bool)
 	return ok && enabled
+}
+
+// WithRequiredPersist returns a derived context under which a Manager update whose
+// save fails returns the error and changes nothing. Without it a failed save is only
+// logged and the update stays in memory.
+func WithRequiredPersist(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, requiredPersistContextKey{}, true)
+}
+
+func requiresPersist(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	required, ok := ctx.Value(requiredPersistContextKey{}).(bool)
+	return ok && required
 }
 
 // WithDeferredAPIKeyModelAliasRebuild returns a derived context that defers API-key model alias table rebuilds.
