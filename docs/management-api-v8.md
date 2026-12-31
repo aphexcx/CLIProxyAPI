@@ -261,16 +261,8 @@ usage observations and ranks are never written to auth files.
 `PATCH /credentials/status` with `"disabled": true` pauses a credential until
 something says otherwise. The pause is the `disabled` key of the credential file.
 
-- An upload under the same name, or another program's write of the file, keeps the
-  pause when its JSON has no `disabled` key. The hub adds the key to the new file.
-- JSON with `"disabled": false` turns the credential on. A file that the hub saved
-  while the credential was on has that key, so a copy taken before the pause ends it.
-- A delete ends the pause with the credential. So does a file without the key that is
-  put in place while the hub is stopped.
-
-This holds for every file whose credential is off, also when the hub switched it off
-itself. A file that a plugin expands into several credentials counts as paused only when
-all of them are off.
+An upload under the same name, or another program's write of the file, whose JSON has no
+`disabled` key turns the credential on, like one with `"disabled": false`.
 
 When the pause or its end cannot be saved, the status PATCH answers 500 and the credential
 stays as it was. A Git, Postgres or object store writes its local copy first; when only the

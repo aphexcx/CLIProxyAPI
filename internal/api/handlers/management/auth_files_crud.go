@@ -11,10 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -303,14 +301,6 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 			dst = abs
 		}
 	}
-	// A status PATCH waits until the upload is published, so neither undoes the other.
-	h.authStatusMu.Lock()
-	unlockStatus := sync.OnceFunc(h.authStatusMu.Unlock)
-	defer unlockStatus()
-	data, err := h.keepPause(dst, data)
-	if err != nil {
-		return err
-	}
 	auth, err := h.buildAuthFromFileData(dst, data)
 	if err != nil {
 		return err
@@ -323,7 +313,6 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if err := h.upsertAuthRecord(ctx, auth); err != nil {
 		return err
 	}
-	unlockStatus()
 	if h.postAuthPersistHook != nil {
 		if errHook := h.postAuthPersistHook(ctx, auth); errHook != nil {
 			return fmt.Errorf("post-auth persist hook failed: %w", errHook)
@@ -344,14 +333,6 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	}
 	dst = filepath.Clean(dst)
 
-	// A status PATCH waits until the upload is published, so neither undoes the other.
-	h.authStatusMu.Lock()
-	unlockStatus := sync.OnceFunc(h.authStatusMu.Unlock)
-	defer unlockStatus()
-	data, errPause := h.keepPause(dst, data)
-	if errPause != nil {
-		return errPause
-	}
 	auths, metadata, errBuild := h.buildAuthsFromFileDataV8(dst, data)
 	if errBuild != nil {
 		return errBuild
@@ -367,7 +348,6 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	if errReconcile := h.reconcileV8UploadedAuths(ctx, dst, auths); errReconcile != nil {
 		return errReconcile
 	}
-	unlockStatus()
 	if h.postAuthPersistHook != nil {
 		for _, auth := range auths {
 			if auth == nil {
@@ -379,43 +359,6 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 		}
 	}
 	return nil
-}
-
-// keepPause returns the uploaded bytes with the pause of the credential they replace,
-// unless they state the disabled flag themselves.
-func (h *Handler) keepPause(dst string, data []byte) ([]byte, error) {
-	if !h.authFilePaused(dst) {
-		return data, nil
-	}
-	flagged, errCarry := coreauth.CarryDisabledFlag(data)
-	if errCarry != nil {
-		return nil, fmt.Errorf("failed to keep the credential paused: %w", errCarry)
-	}
-	return flagged, nil
-}
-
-// authFilePaused reports whether the credential at path is paused, on disk or in memory.
-func (h *Handler) authFilePaused(path string) bool {
-	if current, errRead := os.ReadFile(path); errRead == nil {
-		if disabled, _ := coreauth.CredentialDisabledFlag(current); disabled {
-			return true
-		}
-	}
-	if h.authManager == nil {
-		return false
-	}
-	auths := h.authManager.List()
-	if !slices.ContainsFunc(auths, func(auth *coreauth.Auth) bool { return coreauth.FilePaused([]*coreauth.Auth{auth}) }) {
-		return false
-	}
-	resolved := canonicalV8AuthFilePath(path)
-	var seats []*coreauth.Auth
-	for _, auth := range auths {
-		if h.authMatchesV8SourcePath(auth, path, resolved) {
-			seats = append(seats, auth)
-		}
-	}
-	return coreauth.FilePaused(seats)
 }
 
 func (h *Handler) writeAuthFileBytesV8(dst string, data []byte, lockCodex bool) error {
@@ -797,10 +740,6 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 			Metadata:  metadata,
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
-		}
-		if disabled, _ := coreauth.ParseCredentialBool(metadata["disabled"]); disabled {
-			auth.Disabled = true
-			auth.Status = coreauth.StatusDisabled
 		}
 	}
 	auth.ID = authID

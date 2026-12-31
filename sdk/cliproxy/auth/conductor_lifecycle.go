@@ -232,16 +232,6 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 	if auth.HasFileSnapshot() && !auth.FileSnapshotMatchesDisk() {
 		return nil, false, nil
 	}
-	if auth.HasFileSnapshot() {
-		// A seat that a paused file gains is paused like the others in it.
-		m.mu.RLock()
-		pauseCarried := m.carryPauseLocked(nil, auth)
-		m.mu.RUnlock()
-		if pauseCarried {
-			// Before registerLocked, which gives the mutation gate back.
-			saveCarriedPause(auth.FileSnapshotPath(), auth)
-		}
-	}
 	registered, err = m.registerLocked(ctx, auth, releaseMutation)
 	return registered, false, err
 }
@@ -587,11 +577,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth = merged
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
-	}
-	// A credential file that does not state the flag must not end a pause.
-	carriedPausePath := ""
-	if isFileSnapshot && m.carryPauseLocked(existing, auth) {
-		carriedPausePath = auth.FileSnapshotPath()
 	}
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
@@ -1005,9 +990,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	forgetGen := authClone.Generation
 	m.mu.Unlock()
 	_ = schedulerSnapshot
-	if carriedPausePath != "" {
-		saveCarriedPause(carriedPausePath, auth)
-	}
 	if shouldForgetWeighted {
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
 	}

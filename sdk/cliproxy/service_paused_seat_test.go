@@ -360,7 +360,7 @@ func (h *seatHub) requireServing(when string) {
 	}
 }
 
-// requirePauseLasts checks what comes after the write: a token refresh, then the next start.
+// requirePauseLasts checks what comes after the pause: a token refresh, then the next start.
 func (h *seatHub) requirePauseLasts() {
 	h.t.Helper()
 	if _, errRefresh := h.service.coreManager.ForceRefreshAuth(context.Background(), h.seat); errRefresh != nil {
@@ -381,54 +381,6 @@ func (h *seatHub) requirePausedAtNextStart() {
 	next.requirePaused("at the next start")
 	next.settle()
 	next.requirePaused("at the next start, with the directory scanned")
-}
-
-func TestPausedSeatStaysPausedThroughUpload(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		v8, asForm bool
-	}{
-		{"v0 form", false, true},
-		{"v0 raw", false, false},
-		{"v8 form", true, true},
-		{"v8 raw", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newSeatHub(t)
-			h.pause()
-			h.must(h.upload(tc.v8, tc.asForm, h.seat, seatJSON("token-0")))
-			h.requirePaused("after the upload")
-			h.settle()
-			h.requirePaused("after the watcher saw the upload")
-			if got := h.file()["access_token"]; got != "token-0" {
-				t.Fatalf("access_token = %v, want the uploaded one", got)
-			}
-			h.requirePausedAtNextStart()
-			h.requirePauseLasts()
-		})
-	}
-}
-
-func TestPausedSeatStaysPausedThroughFileWrite(t *testing.T) {
-	for _, rename := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rename=%t", rename), func(t *testing.T) {
-			h := newSeatHub(t)
-			h.pause()
-			h.writeFile(rename, seatJSON("token-1"))
-			h.awaitToken("token-1")
-			if !h.listed() || h.picked() {
-				t.Fatalf("after the write was taken in: disabled = %t, picked = %t", h.listed(), h.picked())
-			}
-			h.eventually("the file carries the flag again", func() bool { return h.file()["disabled"] == true })
-			h.settle()
-			h.requirePaused("after the watcher saw the flag")
-			if got := h.file()["access_token"]; got != "token-1" {
-				t.Fatalf("access_token = %v, want the written one", got)
-			}
-			h.requirePausedAtNextStart()
-			h.requirePauseLasts()
-		})
-	}
 }
 
 func TestCredentialWriteThatSaysEnabledResumesSeat(t *testing.T) {
