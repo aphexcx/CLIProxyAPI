@@ -126,3 +126,61 @@ func TestFileSnapshotDoesNotInventAPause(t *testing.T) {
 		t.Fatalf("the file's disabled = %v, want none", got)
 	}
 }
+
+// pluginSeats registers the seats of one plugin file, paused or not, and returns what the
+// plugin now makes of the file: the same seats, all on.
+func pluginSeats(t *testing.T, m *Manager, path string, paused map[string]bool) map[string]*Auth {
+	t.Helper()
+	parsed := make(map[string]*Auth, len(paused))
+	for id, off := range paused {
+		seat := &Auth{ID: id, Provider: "plugin", Status: StatusActive, Metadata: map[string]any{"project": id}, Attributes: map[string]string{AttributePath: path}}
+		MarkPluginVirtualAuth(seat, path, len(parsed))
+		parsed[id] = seat.Clone()
+		if off {
+			seat.Disabled, seat.Status, seat.Metadata["disabled"] = true, StatusDisabled, true
+		}
+		if _, errRegister := m.Register(context.Background(), seat); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	return parsed
+}
+
+// The flag of a file switches off every seat in it, so one seat that is off by itself
+// must not put it there.
+func TestFileSnapshotOneSeatOffDoesNotPauseItsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	m := NewManager(nil, nil, nil)
+	parsed := pluginSeats(t, m, path, map[string]bool{"seat-a": true, "seat-b": false})
+	updated := updateFromFile(t, m, parsed["seat-a"], path, `{"type":"plugin"}`)
+	if updated.Disabled {
+		t.Fatal("the seat stayed off although the plugin says it is on and nobody paused the file")
+	}
+	if got := sourceDisabled(t, path); got != nil {
+		t.Fatalf("the file's disabled = %v, want none", got)
+	}
+}
+
+// A seat that a paused file gains is paused like the others, whichever is taken in first.
+func TestFileSnapshotNewSeatOfAPausedFileIsPaused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	m := NewManager(nil, nil, nil)
+	pluginSeats(t, m, path, map[string]bool{"seat-a": true, "seat-b": true})
+	content := []byte(`{"type":"plugin"}`)
+	if errWrite := os.WriteFile(path, content, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	added := &Auth{ID: "seat-c", Provider: "plugin", Status: StatusActive, Attributes: map[string]string{AttributePath: path}}
+	MarkPluginVirtualAuth(added, path, 2)
+	added.BindFileSnapshot(path, content)
+	registered, exists, errRegister := m.RegisterFileSnapshotIfAbsent(WithSkipPersist(context.Background()), added)
+	if errRegister != nil || exists || registered == nil {
+		t.Fatalf("register: %v %t %v", registered, exists, errRegister)
+	}
+	if !registered.Disabled || registered.Status != StatusDisabled {
+		t.Fatalf("disabled = %t, status = %s, want the new seat paused", registered.Disabled, registered.Status)
+	}
+	if got := sourceDisabled(t, path); got != true {
+		t.Fatalf("the file's disabled = %v, want true", got)
+	}
+}

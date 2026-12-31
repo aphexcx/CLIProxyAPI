@@ -268,8 +268,11 @@ something says otherwise. The pause is the `disabled` key of the credential file
 - A delete ends the pause with the credential. So does a file without the key that is
   put in place while the hub is stopped.
 
-When the change cannot be saved, the call answers 500 and nothing changes: the
-credential stays as it was, in memory and in its file.
+This holds for every credential that is off, also one that the hub switched off itself.
+
+When the change cannot be saved, the call answers 500 and the credential stays as it
+was. A Git, Postgres or object store writes its local copy first; when only the remote
+save failed, the hub can still take the change in from that copy.
 
 ### Refused credentials
 

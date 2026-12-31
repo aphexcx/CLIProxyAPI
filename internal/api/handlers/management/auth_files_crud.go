@@ -404,12 +404,13 @@ func (h *Handler) authFilePaused(path string) bool {
 		return false
 	}
 	resolved := canonicalV8AuthFilePath(path)
+	var seats []*coreauth.Auth
 	for _, auth := range h.authManager.List() {
-		if coreauth.IsPaused(auth) && h.authMatchesV8SourcePath(auth, path, resolved) {
-			return true
+		if h.authMatchesV8SourcePath(auth, path, resolved) {
+			seats = append(seats, auth)
 		}
 	}
-	return false
+	return coreauth.FilePaused(seats)
 }
 
 func (h *Handler) writeAuthFileBytesV8(dst string, data []byte, lockCodex bool) error {

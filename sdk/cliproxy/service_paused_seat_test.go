@@ -85,8 +85,10 @@ type seatHub struct {
 	handler http.Handler
 	authDir string
 	seat    string
-	markers int
 }
+
+// seatMarkers numbers the marker files of all hubs, so that none finds one that is there already.
+var seatMarkers atomic.Int64
 
 // startSeatHub starts a hub over authDir, the way a start of the service does.
 func startSeatHub(t *testing.T, authDir, seat string) *seatHub {
@@ -176,8 +178,7 @@ func (h *seatHub) eventually(what string, ok func() bool) {
 func (h *seatHub) settle() {
 	h.t.Helper()
 	for range 2 {
-		h.markers++
-		name := fmt.Sprintf("codex-marker-%d-%s", h.markers, h.seat)
+		name := fmt.Sprintf("codex-marker-%d-%s", seatMarkers.Add(1), h.seat)
 		h.place(name, `{"type":"codex","access_token":"marker","disabled":true}`)
 		h.eventually("the watcher took the marker in", func() bool {
 			_, ok := h.service.coreManager.GetByID(name)

@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	log "github.com/sirupsen/logrus"
 )
 
 // CredentialDisabledFlag reads the disabled flag of credential JSON the way the
@@ -33,26 +34,46 @@ func CarryDisabledFlag(data []byte) ([]byte, error) {
 	return ojson.SetBytes(data, "disabled", true)
 }
 
-// IsPaused reports whether the credential is off by its own disabled flag, and not
-// for a reason that ends with the state that gave it.
-func IsPaused(auth *Auth) bool {
-	if auth == nil || !auth.Disabled {
-		return false
+// FilePaused reports whether a credential file is paused, given every seat that was
+// loaded from it. A plugin can expand one file into several seats, and the flag of the
+// file switches off all of them, so one seat that is off by itself does not count.
+func FilePaused(seats []*Auth) bool {
+	for _, seat := range seats {
+		if seat == nil || !seat.Disabled {
+			return false
+		}
+		if flag, _ := ParseCredentialBool(seat.Metadata["disabled"]); !flag {
+			return false
+		}
 	}
-	flag, _ := ParseCredentialBool(auth.Metadata["disabled"])
-	return flag
+	return len(seats) > 0
 }
 
-// carryPause keeps a paused credential paused when its file was replaced by one that
-// does not state the flag. It reports whether the file still needs the flag.
-func carryPause(existing, snapshot *Auth) bool {
-	if !snapshot.fileSnapshotOmitsDisabled || !IsPaused(existing) {
+// carryPauseLocked keeps a seat paused when its paused file was replaced by one that does
+// not state the flag. existing is nil for a seat that the file did not have before. It
+// reports whether the file still needs the flag. The caller holds m.mu.
+func (m *Manager) carryPauseLocked(existing, snapshot *Auth) bool {
+	if !snapshot.fileSnapshotOmitsDisabled {
+		return false
+	}
+	var seats []*Auth
+	if existing != nil {
+		seats = append(seats, existing)
+	}
+	if path := snapshot.Attributes[AttributePath]; path != "" {
+		for id, auth := range m.auths {
+			if id != snapshot.ID && auth != nil && auth.Attributes[AttributePath] == path {
+				seats = append(seats, auth)
+			}
+		}
+	}
+	if !FilePaused(seats) {
 		return false
 	}
 	snapshot.Disabled = true
 	snapshot.Status = StatusDisabled
 	if snapshot.StatusMessage == "" {
-		snapshot.StatusMessage = existing.StatusMessage
+		snapshot.StatusMessage = seats[0].StatusMessage
 	}
 	if snapshot.Metadata == nil {
 		snapshot.Metadata = make(map[string]any)
@@ -61,9 +82,17 @@ func carryPause(existing, snapshot *Auth) bool {
 	return true
 }
 
-// writeCarriedPause adds the flag to the credential file as it stands now, so that the
-// pause also outlives the next start. A file that is gone or states the flag by now is
-// left alone.
+// saveCarriedPause adds the flag to the file of a seat that carryPauseLocked kept paused,
+// so that the pause also outlives the next start. The caller holds the seat's mutation
+// gate, so no resume can come in between.
+func saveCarriedPause(path string, auth *Auth) {
+	if errWrite := writeCarriedPause(path, IsCodexAuthRecord(auth)); errWrite != nil {
+		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Errorf("credential stays paused in memory only, its file does not carry the flag: %v", errWrite)
+	}
+}
+
+// writeCarriedPause adds the flag to the credential file as it stands now. A file that is
+// gone or states the flag by now is left alone.
 func writeCarriedPause(path string, lockCodex bool) error {
 	write := func() error {
 		target, errResolve := filepath.EvalSymlinks(path)

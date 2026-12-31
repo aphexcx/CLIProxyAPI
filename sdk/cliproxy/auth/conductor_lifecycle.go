@@ -232,6 +232,16 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 	if auth.HasFileSnapshot() && !auth.FileSnapshotMatchesDisk() {
 		return nil, false, nil
 	}
+	if auth.HasFileSnapshot() {
+		// A seat that a paused file gains is paused like the others in it.
+		m.mu.RLock()
+		pauseCarried := m.carryPauseLocked(nil, auth)
+		m.mu.RUnlock()
+		if pauseCarried {
+			// Before registerLocked, which gives the mutation gate back.
+			saveCarriedPause(auth.FileSnapshotPath(), auth)
+		}
+	}
 	registered, err = m.registerLocked(ctx, auth, releaseMutation)
 	return registered, false, err
 }
@@ -580,7 +590,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	// A credential file that does not state the flag must not end a pause.
 	carriedPausePath := ""
-	if isFileSnapshot && carryPause(existing, auth) {
+	if isFileSnapshot && m.carryPauseLocked(existing, auth) {
 		carriedPausePath = auth.FileSnapshotPath()
 	}
 	auth.localModelManager = nil
@@ -995,10 +1005,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	m.mu.Unlock()
 	_ = schedulerSnapshot
 	if carriedPausePath != "" {
-		// The caller still holds the mutation gate, so no resume can come in between.
-		if errWrite := writeCarriedPause(carriedPausePath, IsCodexAuthRecord(auth)); errWrite != nil {
-			log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Errorf("credential stays paused in memory only, its file does not carry the flag: %v", errWrite)
-		}
+		saveCarriedPause(carriedPausePath, auth)
 	}
 	if shouldForgetWeighted {
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)

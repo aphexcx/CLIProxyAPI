@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +55,46 @@ func TestUploadAuthFileFollowsFlagOfPluginOnlyType(t *testing.T) {
 			}
 			if file["disabled"] != true {
 				t.Fatalf("file = %s, want it disabled", data)
+			}
+		})
+	}
+}
+
+// One file can hold several seats of a plugin. An upload carries the pause of the file,
+// not that of one seat in it.
+func TestKeepPauseOfAFileWithSeveralSeats(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		aOff, bOff   bool
+		wantDisabled bool
+	}{
+		{"one seat is off by itself", true, false, false},
+		{"the file is paused", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "accounts.json")
+			manager := coreauth.NewManager(nil, nil, nil)
+			for i, off := range []bool{tc.aOff, tc.bOff} {
+				seat := &coreauth.Auth{
+					ID: string(rune('a' + i)), Provider: "plugin", Status: coreauth.StatusActive,
+					Attributes: map[string]string{coreauth.AttributePath: path},
+				}
+				coreauth.MarkPluginVirtualAuth(seat, path, i)
+				if off {
+					sdkAuth.SetCredentialDisabled(seat, true)
+				}
+				if _, errRegister := manager.Register(context.Background(), seat); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager)
+			kept, errKeep := h.keepPause(path, []byte(`{"type":"plugin"}`))
+			if errKeep != nil {
+				t.Fatal(errKeep)
+			}
+			if disabled, _ := coreauth.CredentialDisabledFlag(kept); disabled != tc.wantDisabled {
+				t.Fatalf("uploaded JSON = %s, want disabled = %t", kept, tc.wantDisabled)
 			}
 		})
 	}
