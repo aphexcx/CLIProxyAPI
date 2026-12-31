@@ -9,8 +9,8 @@ import (
 // management call. It lives in memory only, so a restart ends it.
 type SwitchedOn struct {
 	At time.Time `json:"at"`
-	// Call is the method and path of the call. It is empty when no call did it: another
-	// program wrote the file, or the hub itself switched the credential back on.
+	// Call is the method and path of the call. It is empty when no call did it, for
+	// example when another program wrote the file.
 	Call string `json:"call"`
 }
 

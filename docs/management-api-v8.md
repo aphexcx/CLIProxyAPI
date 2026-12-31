@@ -272,6 +272,10 @@ This holds for every file whose credential is off, also when the hub switched it
 itself. A file that a plugin expands into several credentials counts as paused only when
 all of them are off.
 
+When the pause or its end cannot be saved, the status PATCH answers 500 and the credential
+stays as it was. A Git, Postgres or object store writes its local copy first; when only the
+remote save failed, the hub can still take the change in from that copy.
+
 The credential's `note` can tell people why it is off and on whose word. Set it with
 `PATCH /credentials/fields`, also while the credential is paused:
 
@@ -279,10 +283,13 @@ The credential's `note` can tell people why it is off and on whose word. Set it 
 {"name": "claude-seat.json", "note": "Off: another assistant runs on it. On the owner's word."}
 ```
 
-The note is stored in the credential file, so it survives a restart. The panel shows the
-whole note on the card of a credential that is off, in the compact view too. The hub never
-changes the note itself, so whoever ends the pause also clears it. An upload replaces it
-with the rest of the file.
+The note is stored in the credential file, so it survives a restart. When it cannot be
+saved, this call still answers 200 and the note lasts until the restart. A credential that
+a plugin expanded from its file takes no note; the call answers 409. The panel shows the
+whole note on the card of a credential that is off, in the compact view too.
+
+Nothing clears the note when the credential is switched on, the panel's switch included.
+That is left to whoever wrote it. An upload replaces the note with the rest of the file.
 
 Every entry of `GET /v8/management/credentials` has a `switched_on` field. It is `null`,
 or it states when the credential was last switched from off to on, and by which call:
@@ -292,15 +299,12 @@ or it states when the credential was last switched from off to on, and by which 
 ```
 
 `call` is the method and path of the management call, without its query. The panel uses
-the v8 path. `call` is empty when no management call did it: another program wrote the
-file, or the hub itself switched the credential back on. The field is kept in memory, so it
-is `null` after a restart, and for a credential that was deleted and added again. A pause,
-or any other change of a credential that is on already, leaves it as it is. The v0 list
-does not have it.
-
-When the change cannot be saved, the call answers 500 and the credential stays as it
-was. A Git, Postgres or object store writes its local copy first; when only the remote
-save failed, the hub can still take the change in from that copy.
+the v8 path. `call` is empty when no management call did it, for example when another
+program wrote the file. It can also be empty for a moment while an upload is still
+running; the path then follows under the same `at`. The field is kept in memory, so it is
+`null` after a restart, and for a credential that was deleted and added again. A pause, or
+a later change of a credential that is on already, leaves it as it is. The v0 list does
+not have it.
 
 ### Refused credentials
 
