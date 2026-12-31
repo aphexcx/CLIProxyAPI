@@ -272,6 +272,32 @@ This holds for every file whose credential is off, also when the hub switched it
 itself. A file that a plugin expands into several credentials counts as paused only when
 all of them are off.
 
+The credential's `note` can tell people why it is off and on whose word. Set it with
+`PATCH /credentials/fields`, also while the credential is paused:
+
+```json
+{"name": "claude-seat.json", "note": "Off: another assistant runs on it. On the owner's word."}
+```
+
+The note is stored in the credential file, so it survives a restart. The panel shows the
+whole note on the card of a credential that is off, in the compact view too. The hub never
+changes the note itself, so whoever ends the pause also clears it. An upload replaces it
+with the rest of the file.
+
+Every entry of `GET /v8/management/credentials` has a `switched_on` field. It is `null`,
+or it states when the credential was last switched from off to on, and by which call:
+
+```json
+{"at": "2026-12-31T09:00:00Z", "call": "PATCH /v8/management/credentials/status"}
+```
+
+`call` is the method and path of the management call, without its query. The panel uses
+the v8 path. `call` is empty when no management call did it: another program wrote the
+file, or the hub itself switched the credential back on. The field is kept in memory, so it
+is `null` after a restart, and for a credential that was deleted and added again. A pause,
+or any other change of a credential that is on already, leaves it as it is. The v0 list
+does not have it.
+
 When the change cannot be saved, the call answers 500 and the credential stays as it
 was. A Git, Postgres or object store writes its local copy first; when only the remote
 save failed, the hub can still take the change in from that copy.

@@ -433,6 +433,7 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		fileData := gin.H{"name": name, "size": candidate.info.Size(), "modtime": candidate.info.ModTime(), "cooldowns": nil}
 		if isV8 {
 			fileData["refusal"] = nil
+			fileData["switched_on"] = nil
 		}
 
 		// Read file to get type field
@@ -739,6 +740,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
 	if quota.v8 {
 		entry["credential_generation"] = auth.CredentialGeneration()
+		entry["switched_on"] = auth.SwitchedOn()
 		// Only expose provider identity fields, never the credential metadata itself.
 		for _, identityField := range authFileIdentityFields(auth.Provider) {
 			if value, ok := auth.Metadata[identityField].(string); ok {

@@ -133,6 +133,15 @@
   @include text-ellipsis;
 }
 
+/* The note of a switched-off credential says why it is off, so it is never cut. */
+.noteOff {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- 告警行 ---------- */
 
 .warning {

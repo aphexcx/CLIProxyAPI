@@ -389,6 +389,8 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 			setHeader(snapshot.serverID)
 			c.Set(managementIdentityKey, managementIdentity{id: snapshot.serverID, setHeader: setHeader})
 		}
+		// The path without its query, which can carry a name.
+		c.Request = c.Request.WithContext(coreauth.WithManagementCall(c.Request.Context(), c.Request.Method+" "+c.Request.URL.Path))
 		c.Next()
 	}
 }
