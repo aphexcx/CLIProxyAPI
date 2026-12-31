@@ -258,11 +258,11 @@ usage observations and ranks are never written to auth files.
 
 ### Paused credentials
 
-`PATCH /credentials/status` with `"disabled": true` pauses a credential until
-something says otherwise. The pause is the `disabled` key of the credential file.
+`PATCH /credentials/status` with `"disabled": true` pauses a credential until it is
+switched on again. The pause is the `disabled` key of the credential file.
 
-An upload under the same name, or another program's write of the file, whose JSON has no
-`disabled` key turns the credential on, like one with `"disabled": false`.
+An upload under the same name, or another program's write of the file, ends the pause when
+its JSON has no `disabled` key, as it does with `"disabled": false`.
 
 When the pause or its end cannot be saved, the status PATCH answers 500 and the credential
 stays as it was. A Git, Postgres or object store writes its local copy first; when only the
