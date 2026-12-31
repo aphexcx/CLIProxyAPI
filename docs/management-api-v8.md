@@ -256,6 +256,21 @@ and a later usage poll may restore a hold if the window remains full.
 `routing.cooldown.save-cooldown-status: true` persists holds across restarts;
 usage observations and ranks are never written to auth files.
 
+### Paused credentials
+
+`PATCH /credentials/status` with `"disabled": true` pauses a credential until
+something says otherwise. The pause is the `disabled` key of the credential file.
+
+- An upload under the same name, or another program's write of the file, keeps the
+  pause when its JSON has no `disabled` key. The hub adds the key to the new file.
+- JSON with `"disabled": false` turns the credential on. A file that the hub saved
+  while the credential was on has that key, so a copy taken before the pause ends it.
+- A delete ends the pause with the credential. So does a file without the key that is
+  put in place while the hub is stopped.
+
+When the change cannot be saved, the call answers 500 and nothing changes: the
+credential stays as it was, in memory and in its file.
+
 ### Refused credentials
 
 Every entry of `GET /v8/management/credentials` has a `refusal` field. It is

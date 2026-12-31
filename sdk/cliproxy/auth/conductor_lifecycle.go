@@ -578,6 +578,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
 	}
+	// A credential file that does not state the flag must not end a pause.
+	carriedPausePath := ""
+	if isFileSnapshot && carryPause(existing, auth) {
+		carriedPausePath = auth.FileSnapshotPath()
+	}
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
@@ -876,6 +881,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			m.mu.Unlock()
 			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
 		}
+		if requiresPersist(ctx) {
+			m.mu.Unlock()
+			return nil, false, baseSuperseded, false, fmt.Errorf("persist auth: %w", errPersist)
+		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
 	}
@@ -985,6 +994,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	forgetGen := authClone.Generation
 	m.mu.Unlock()
 	_ = schedulerSnapshot
+	if carriedPausePath != "" {
+		// The caller still holds the mutation gate, so no resume can come in between.
+		if errWrite := writeCarriedPause(carriedPausePath, IsCodexAuthRecord(auth)); errWrite != nil {
+			log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Errorf("credential stays paused in memory only, its file does not carry the flag: %v", errWrite)
+		}
+	}
 	if shouldForgetWeighted {
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
 	}

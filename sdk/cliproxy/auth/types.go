@@ -195,6 +195,8 @@ type Auth struct {
 	// unversioned file snapshots.
 	fileSnapshotPath   string `json:"-"`
 	fileSnapshotDigest string `json:"-"`
+	// fileSnapshotOmitsDisabled is set when that file does not state the disabled flag.
+	fileSnapshotOmitsDisabled bool `json:"-"`
 }
 
 var readAuthSnapshotFileFunc = os.ReadFile
@@ -232,6 +234,8 @@ func (a *Auth) BindFileSnapshot(path string, data []byte) {
 	}
 	a.fileSnapshotPath = strings.TrimSpace(path)
 	a.fileSnapshotDigest = digest
+	_, stated := CredentialDisabledFlag(data)
+	a.fileSnapshotOmitsDisabled = !stated
 }
 
 const invalidatedFileSnapshotDigest = "invalidated"
@@ -244,6 +248,7 @@ func (a *Auth) ClearFileSnapshot() {
 	}
 	a.fileSnapshotPath = ""
 	a.fileSnapshotDigest = ""
+	a.fileSnapshotOmitsDisabled = false
 }
 
 // InvalidateFileSnapshot marks an unversioned file snapshot as discarded so a
